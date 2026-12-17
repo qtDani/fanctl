@@ -56,6 +56,9 @@ The configuration lives in `C:\ProgramData\fanctl\config.toml`. Per-user setting
 
 ## Credits
 
+- [OpenRGB](https://gitlab.com/CalcProgrammer1/OpenRGB) (GPL-2.0-or-later): the protocols of the Gigabyte and ASUS lighting controllers come from its work, through Duce.
 - [PawnIO](https://github.com/namazso/PawnIO) and its [signed modules](https://github.com/namazso/PawnIO.Modules) (LGPL-2.1) provide hardware access.
 - The register layouts for the ITE chips and AMD temperatures are adapted from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0).
 - [egui](https://github.com/emilk/egui) draws the UI, with a vendored `egui_software_backend` (MIT/Apache-2.0).
+
+fanctl is not affiliated with Gigabyte, ASUS, NVIDIA or OpenRGB.
