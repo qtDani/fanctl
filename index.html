@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fanctl</title>
+<meta name="description" content="Fan curves and RGB lighting for Windows, in a small native app.">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<style>
+  :root {
+    --bg: #f3f3f3; --surface: #ffffff; --border: #dcdcdc; --text: #1b1b1b; --muted: #5f5f5f;
+    --accent: #0067c0; --accent-text: #ffffff; --code: #ececec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1c1c1c; --surface: #262626; --border: #3a3a3a; --text: #f2f2f2; --muted: #a8a8a8;
+      --accent: #4cc2ff; --accent-text: #0b1a24; --code: #303030; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.55 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 960px; margin: 0 auto; padding: 0 16px 64px; }
+  header { display: flex; align-items: center; gap: 12px; padding: 20px 0; }
+  header svg { width: 32px; height: 32px; color: var(--accent); }
+  header strong { font-size: 20px; font-weight: 600; }
+  header nav { margin-left: auto; display: flex; gap: 20px; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .hero { padding: 48px 0 40px; }
+  .hero h1 { font-size: clamp(32px, 6vw, 52px); line-height: 1.1; margin: 0 0 16px; font-weight: 600; letter-spacing: -0.5px; }
+  .hero p { font-size: 19px; color: var(--muted); max-width: 640px; margin: 0 0 28px; }
+  .btn { display: inline-block; background: var(--accent); color: var(--accent-text); padding: 11px 22px;
+    font-weight: 600; border: 1px solid var(--accent); }
+  .btn:hover { text-decoration: none; filter: brightness(1.08); }
+  .btn.ghost { background: transparent; color: var(--text); border-color: var(--border); margin-left: 8px; }
+  .note { font-size: 13px; color: var(--muted); margin-top: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+  .card { background: var(--surface); border: 1px solid var(--border); padding: 20px; }
+  .card h3 { margin: 0 0 6px; font-size: 17px; font-weight: 600; }
+  .card p { margin: 0; color: var(--muted); font-size: 15px; }
+  h2 { font-size: 24px; font-weight: 600; margin: 56px 0 16px; }
+  table { width: 100%; border-collapse: collapse; background: var(--surface); border: 1px solid var(--border); font-size: 15px; }
+  th, td { text-align: left; padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { font-weight: 600; width: 34%; }
+  tr:last-child td, tr:last-child th { border-bottom: 0; }
+  code { background: var(--code); padding: 1px 5px; font-family: "Cascadia Code", Consolas, monospace; font-size: 14px; }
+  ol { padding-left: 20px; } ol li { margin-bottom: 6px; }
+  footer { border-top: 1px solid var(--border); margin-top: 64px; padding-top: 20px; color: var(--muted); font-size: 14px; }
+  @media (max-width: 560px) { header nav { gap: 14px; font-size: 15px; } .btn.ghost { margin: 8px 0 0; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M10.6 12.4C10.2 7.6 13.2 3.4 19.2 3.6 14.8 5 13.4 8.2 13.4 12.2z"/>
+      <path d="M10.6 12.4C10.2 7.6 13.2 3.4 19.2 3.6 14.8 5 13.4 8.2 13.4 12.2z" transform="rotate(120 12 12)"/>
+      <path d="M10.6 12.4C10.2 7.6 13.2 3.4 19.2 3.6 14.8 5 13.4 8.2 13.4 12.2z" transform="rotate(240 12 12)"/>
+    </svg>
+    <strong>fanctl</strong>
+    <nav><a href="#hardware">Hardware</a><a href="https://github.com/qtDani/fanctl">GitHub</a></nav>
+  </header>
+
+  <section class="hero">
+    <h1>Quiet fans, without the fuss.</h1>
+    <p>Fan curves and RGB lighting for Windows in one small native app. Name your fans once, pick a preset, and fanctl handles the rest.</p>
+    <a class="btn" href="https://github.com/qtDani/fanctl/releases/latest">Download for Windows</a>
+    <a class="btn ghost" href="https://github.com/qtDani/fanctl">Source code</a>
+    <div class="note">Windows 10/11, x64. Free and open source.</div>
+  </section>
+
+  <div class="grid">
+    <div class="card"><h3>Light</h3><p>About 2 MB in the tray, no browser engine, and no GPU use. The window only runs while it's open.</p></div>
+    <div class="card"><h3>Guided setup</h3><p>Each fan output spins in turn so you can see which is which and name it. Fans with the same name move together.</p></div>
+    <div class="card"><h3>Automatic sensors</h3><p>The AIO follows the CPU, the graphics card follows the GPU, and case fans follow whichever is hotter.</p></div>
+    <div class="card"><h3>Researched presets</h3><p>Quiet, Balanced and Performance. Smoothing hides X3D temperature spikes, and GPU fans stay off at idle.</p></div>
+    <div class="card"><h3>Safe by design</h3><p>A Windows service drives the fans. If it stops, crashes or the PC sleeps, every fan goes back to the BIOS curve.</p></div>
+    <div class="card"><h3>Lighting too</h3><p>Colours and themes for the motherboard ARGB headers and the graphics card, on the same page as the fans.</p></div>
+  </div>
+
+  <h2 id="hardware">Supported hardware</h2>
+  <table>
+    <tr><th>Motherboard fans</th><td>Gigabyte boards with an ITE IT8696E or IT87952E chip, such as recent AM5 B850/X870 boards. Any normal 3- or 4-pin fan works, including through splitters and daisy chains.</td></tr>
+    <tr><th>Graphics card fans</th><td>NVIDIA, through the driver's NVML API.</td></tr>
+    <tr><th>CPU temperature</th><td>AMD Ryzen, Zen 2 and newer.</td></tr>
+    <tr><th>Lighting</th><td>Gigabyte ITE USB RGB controllers and ASUS NVIDIA graphics cards.</td></tr>
+    <tr><th>Not supported yet</th><td>Nuvoton chips (most ASUS and MSI boards), and fan kits with their own USB hub, such as L-Connect, iCUE LINK or NZXT. On those PCs fanctl still controls NVIDIA GPU fans.</td></tr>
+  </table>
+
+  <h2>Install</h2>
+  <ol>
+    <li>Download <code>fanctl-…-setup.exe</code> from the <a href="https://github.com/qtDani/fanctl/releases/latest">latest release</a>.</li>
+    <li>Run it. If SmartScreen appears, choose <em>More info → Run anyway</em>, because the installer isn't code-signed yet.</li>
+    <li>The installer adds the fanctl service and, if needed, <a href="https://pawnio.eu">PawnIO</a>, the signed driver used to reach the fan chip.</li>
+    <li>fanctl opens the guided setup. Name your fans, pick a preset, and you're done.</li>
+  </ol>
+
+  <footer>
+    fanctl is open source: the app is GPL-3.0, the service and core are MPL-2.0, and the lighting code from <a href="https://github.com/qtDani/Duce">Duce</a> is GPL-2.0.
+    Hardware access uses <a href="https://github.com/namazso/PawnIO">PawnIO</a>.
+  </footer>
+</main>
+</body>
+</html>
