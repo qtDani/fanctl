@@ -1,0 +1,168 @@
+//! Glue between fanctl-core's sensor/fan ids and the concrete hardware.
+//!
+//! Sensor ids: `cpu.tctl`, `cpu.ccdN`, `mb.tempN`, `gpuG.core`.
+//! Fan ids:    `mb.fanN` (motherboard output N), `gpuG.fanF`.
+
+use fanctl_core::controller::{Command, Readings};
+use fanctl_core::ipc::{FanInfo, SensorInfo, Snapshot};
+use fanctl_hw::amd::ZenTemps;
+use fanctl_hw::board::Mainboard;
+use fanctl_hw::gpu::Gpus;
+use fanctl_hw::pawnio::PawnIo;
+
+use crate::log;
+
+enum FanRef {
+    Board(usize),
+    Gpu(u32, u32),
+}
+
+fn parse_fan(id: &str) -> Option<FanRef> {
+    if let Some(n) = id.strip_prefix("mb.fan") {
+        return n.parse().ok().map(FanRef::Board);
+    }
+    let rest = id.strip_prefix("gpu")?;
+    let (g, f) = rest.split_once(".fan")?;
+    Some(FanRef::Gpu(g.parse().ok()?, f.parse().ok()?))
+}
+
+pub struct Hardware {
+    board: Option<Mainboard>,
+    cpu: Option<ZenTemps>,
+    gpus: Option<Gpus>,
+    gpu_min: Vec<u32>,
+    fan_ids: Vec<String>,
+}
+
+impl Hardware {
+    /// Opens every backend that's available; missing ones are logged and skipped.
+    pub fn open() -> Self {
+        let io = PawnIo::load().map_err(|e| log!("PawnIO unavailable: {e}")).ok();
+        let board = io.as_ref().and_then(|io| {
+            Mainboard::open(io, Mainboard::default_snapshot_path()).map_err(|e| log!("motherboard: {e}")).ok()
+        });
+        let cpu = io.as_ref().and_then(|io| ZenTemps::open(io).map_err(|e| log!("CPU temps: {e}")).ok());
+        let gpus = Gpus::open(Gpus::default_state_path()).map_err(|e| log!("NVIDIA GPU: {e}")).ok();
+
+        let mut fan_ids = Vec::new();
+        if let Some(b) = &board {
+            fan_ids.extend((0..b.channels()).map(|i| format!("mb.fan{i}")));
+        }
+        let mut gpu_min = Vec::new();
+        if let Some(g) = &gpus {
+            for gi in 0..g.count().unwrap_or(0) {
+                let r = g.read(gi).ok();
+                gpu_min.push(r.as_ref().and_then(|r| r.min_max).map_or(30, |m| m.0));
+                let n = r.map_or(0, |r| r.fans.len());
+                fan_ids.extend((0..n).map(|f| format!("gpu{gi}.fan{f}")));
+            }
+        }
+        log!(
+            "hardware: board={} cpu={} gpus={} fans={:?}",
+            board.is_some(),
+            cpu.is_some(),
+            gpu_min.len(),
+            fan_ids
+        );
+        Self { board, cpu, gpus, gpu_min, fan_ids }
+    }
+
+    pub fn has_fan(&self, id: &str) -> bool {
+        self.fan_ids.iter().any(|f| f == id)
+    }
+
+    /// Reads every sensor and fan.
+    pub fn sample(&mut self) -> (Readings, Snapshot) {
+        let mut readings = Readings::new();
+        let mut snap = Snapshot::default();
+        let mut sensor = |id: String, label: String, v: Option<f32>| {
+            if let Some(v) = v {
+                readings.insert(id.clone(), v);
+            }
+            snap.sensors.push(SensorInfo { id, label, celsius: v });
+        };
+
+        if let Some(cpu) = &self.cpu
+            && let Some(t) = cpu.read()
+        {
+            sensor("cpu.tctl".into(), "CPU".into(), t.tctl);
+            for (i, c) in t.ccds.iter().enumerate() {
+                sensor(format!("cpu.ccd{}", i + 1), format!("CPU CCD{}", i + 1), Some(*c));
+            }
+        }
+
+        let mut fans = Vec::new();
+        if let Some(b) = &self.board {
+            match b.read() {
+                Ok(r) => {
+                    for (i, t) in r.temps.iter().enumerate() {
+                        sensor(format!("mb.temp{i}"), format!("Motherboard {}", i + 1), *t);
+                    }
+                    for i in 0..b.channels() {
+                        fans.push(FanInfo {
+                            id: format!("mb.fan{i}"),
+                            label: format!("Header {}", i + 1),
+                            rpm: r.rpms.get(i).copied().flatten(),
+                            duty: b.is_controlled(i).then(|| r.pwm[i].duty as f32 / 2.55),
+                            overridden: false,
+                        });
+                    }
+                }
+                Err(e) => log!("board read: {e}"),
+            }
+        }
+
+        if let Some(g) = &self.gpus {
+            for gi in 0..self.gpu_min.len() as u32 {
+                if let Ok(r) = g.read(gi) {
+                    sensor(format!("gpu{gi}.core"), "GPU".into(), r.temp_c);
+                    for (fi, f) in r.fans.iter().enumerate() {
+                        fans.push(FanInfo {
+                            id: format!("gpu{gi}.fan{fi}"),
+                            label: format!("GPU fan {}", fi + 1),
+                            rpm: f.rpm.map(|v| v as f32),
+                            duty: g.is_controlled(gi, fi as u32).then_some(f.percent.map(|p| p as f32)).flatten(),
+                            overridden: false,
+                        });
+                    }
+                }
+            }
+        }
+        snap.fans = fans;
+        (readings, snap)
+    }
+
+    pub fn apply(&mut self, id: &str, cmd: Command) {
+        let res = match (parse_fan(id), cmd) {
+            (Some(FanRef::Board(ch)), Command::SetDuty(d)) => self.board.as_mut().map(|b| b.set_duty(ch, d).map_err(|e| e.to_string())),
+            (Some(FanRef::Board(ch)), Command::Restore) => self.board.as_mut().map(|b| b.restore(ch).map_err(|e| e.to_string())),
+            (Some(FanRef::Gpu(g, f)), Command::SetDuty(d)) => {
+                let min = self.gpu_min.get(g as usize).copied().unwrap_or(30) as f32;
+                self.gpus.as_mut().map(|gp| {
+                    // Below the driver's manual minimum, let the card run its own curve
+                    // (which includes zero-RPM mode at idle).
+                    if d < min { gp.restore(g, f) } else { gp.set_fan(g, f, d) }.map_err(|e| e.to_string())
+                })
+            }
+            (Some(FanRef::Gpu(g, f)), Command::Restore) => self.gpus.as_mut().map(|gp| gp.restore(g, f).map_err(|e| e.to_string())),
+            (None, _) => Some(Err("unknown fan id".into())),
+        };
+        if let Some(Err(e)) = res {
+            log!("apply {id} {cmd:?}: {e}");
+        }
+    }
+
+    /// Hands every fan back to BIOS / driver control.
+    pub fn restore_everything(&mut self) {
+        if let Some(b) = &mut self.board
+            && let Err(e) = b.restore_all()
+        {
+            log!("restore board: {e}");
+        }
+        if let Some(g) = &mut self.gpus
+            && let Err(e) = g.restore_all()
+        {
+            log!("restore gpu: {e}");
+        }
+    }
+}

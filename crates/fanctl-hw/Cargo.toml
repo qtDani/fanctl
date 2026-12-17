@@ -1,0 +1,22 @@
+[package]
+name = "fanctl-hw"
+description = "Hardware access for fanctl: PawnIO, ITE Super I/O, AMD Zen temps, NVIDIA NVML"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libloading = "0.8"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
+nvml-wrapper = "0.13.0"
+
+[dev-dependencies]
+ctrlc = "3"

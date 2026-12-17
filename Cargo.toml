@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/fanctl-core",
+    "crates/fanctl-hw",
+    "crates/fanctl-service",
+    "crates/fanctl-rgb",
+    "crates/fanctl-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+thiserror = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+# The service relies on unwinding: Drop impls hand the fans back to the BIOS on a panic.
+panic = "unwind"
+
+[profile.release.package.fanctl-ui]
+opt-level = "s"
+
+# The software renderer is far too slow unoptimized; optimize dependencies even in debug.
+[profile.dev.package."*"]
+opt-level = 2
+
+[patch.crates-io]
+# From Duce: fixes immediate redraws when egui asked for a delayed one (a full CPU core otherwise).
+egui_software_backend = { path = "vendor/egui_software_backend" }

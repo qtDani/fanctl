@@ -1,0 +1,14 @@
+[package]
+name = "fanctl-service"
+description = "fanctl background service: reads sensors and drives fans"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fanctl-core = { path = "../fanctl-core" }
+fanctl-hw = { path = "../fanctl-hw" }
+serde_json.workspace = true
+tokio = { version = "1.54.2", features = ["rt", "macros", "time", "sync", "net", "io-util", "signal"] }
+windows-service = "0.8.1"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization"] }

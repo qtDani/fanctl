@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Per-user app settings (look, startup, RGB colors) in %APPDATA%\fanctl\settings.txt.
+//! Same key=value format as Duce's settings.txt, plus fanctl's own keys.
+//! Fan curves are NOT here: they belong to the service (C:\ProgramData\fanctl\config.toml).
+use fanctl_rgb::log::{dir, log};
+
+pub const MAX_CUSTOM_THEMES: usize = 6;
+pub const THEME_IDS: [&str; 8] = ["system", "light", "dark", "black", "midnight", "forest", "plum", "sand"];
+
+#[derive(Clone, PartialEq)]
+pub struct RgbTheme {
+    pub name: String,
+    pub fans: u32,
+    pub gpu: u32,
+}
+
+/// A color of -1 means fanctl has never set that controller, so it is left alone.
+#[derive(Clone)]
+pub struct Settings {
+    pub fans_rgb: i32,
+    pub gpu_rgb: i32,
+    pub select_fans: bool,
+    pub select_gpu: bool,
+    pub brightness: i32,
+    pub theme_mode: String,
+    pub accent: usize,
+    /// Start the tray icon with Windows.
+    pub start_at_login: bool,
+    /// Re-apply the saved RGB colors at login.
+    pub rgb_at_login: bool,
+    /// Rounded corners instead of the square Windows 10 look.
+    pub rounded: bool,
+    /// UI size in percent (90, 100, 110, 125).
+    pub ui_scale: u32,
+    /// Show temperatures in °F (curves are still stored in °C).
+    pub fahrenheit: bool,
+    /// What the tray icon shows: "icon", "cpu" or "gpu" (temperature as digits).
+    pub tray_shows: String,
+    pub custom_themes: Vec<RgbTheme>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            fans_rgb: -1,
+            gpu_rgb: -1,
+            select_fans: true,
+            select_gpu: true,
+            brightness: 100,
+            theme_mode: "system".into(),
+            accent: 0,
+            start_at_login: true,
+            rgb_at_login: true,
+            rounded: false,
+            ui_scale: 100,
+            fahrenheit: false,
+            tray_shows: "icon".into(),
+            custom_themes: Vec::new(),
+        }
+    }
+}
+
+/// Saved colors stay as picked; brightness only dims what gets sent to the lights.
+pub fn dim(rgb: i32, brightness: i32) -> i32 {
+    if rgb < 0 {
+        return -1;
+    }
+    let f = |c: i32| c * brightness / 100;
+    f(rgb >> 16 & 255) << 16 | f(rgb >> 8 & 255) << 8 | f(rgb & 255)
+}
+
+fn path() -> std::path::PathBuf {
+    dir().join("settings.txt")
+}
+
+fn hex(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.trim(), 16).ok().map(|v| v & 0xFFFFFF)
+}
+
+fn color(s: &str) -> Option<i32> {
+    if s == "none" { Some(-1) } else { hex(s).map(|v| v as i32) }
+}
+
+pub fn load() -> Settings {
+    let mut s = Settings::default();
+    let Ok(text) = std::fs::read_to_string(path()) else { return s };
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let good = match key {
+            "fans" => color(value).map(|v| s.fans_rgb = v).is_some(),
+            "gpu" => color(value).map(|v| s.gpu_rgb = v).is_some(),
+            "selectFans" => { s.select_fans = value == "1"; true }
+            "selectGpu" => { s.select_gpu = value == "1"; true }
+            "theme" => { if THEME_IDS.contains(&value) { s.theme_mode = value.into(); } true }
+            "accent" => value.parse::<usize>().map(|v| s.accent = v.min(4)).is_ok(),
+            "brightness" => value.parse::<i32>().map(|v| s.brightness = v.clamp(0, 100)).is_ok(),
+            "startAtLogin" => { s.start_at_login = value == "1"; true }
+            "rgbAtLogin" => { s.rgb_at_login = value == "1"; true }
+            "corners" => { s.rounded = value == "rounded"; true }
+            "uiScale" => value.parse::<u32>().map(|v| s.ui_scale = v.clamp(80, 150)).is_ok(),
+            "tempUnit" => { s.fahrenheit = value == "f"; true }
+            "trayShows" => { if ["icon", "cpu", "gpu"].contains(&value) { s.tray_shows = value.into(); } true }
+            "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
+                let parts: Vec<&str> = value.split('|').collect();
+                match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {
+                    (true, Some(fans), Some(gpu)) if !parts[0].trim().is_empty() => {
+                        s.custom_themes.push(RgbTheme { name: parts[0].trim().into(), fans, gpu });
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => true,
+        };
+        if !good {
+            log(&format!("Ignored bad setting: {line}"));
+        }
+    }
+    s
+}
+
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn save(s: &Settings) {
+    let c = |v: i32| if v < 0 { "none".to_string() } else { format!("{v:06X}") };
+    let b = |v: bool| if v { "1" } else { "0" };
+    let mut text = format!(
+        "fans={}\r\ngpu={}\r\nselectFans={}\r\nselectGpu={}\r\ntheme={}\r\naccent={}\r\nbrightness={}\r\nstartAtLogin={}\r\nrgbAtLogin={}\r\ncorners={}\r\nuiScale={}\r\ntempUnit={}\r\ntrayShows={}\r\n",
+        c(s.fans_rgb), c(s.gpu_rgb), b(s.select_fans), b(s.select_gpu), s.theme_mode, s.accent, s.brightness,
+        b(s.start_at_login), b(s.rgb_at_login), if s.rounded { "rounded" } else { "square" }, s.ui_scale,
+        if s.fahrenheit { "f" } else { "c" }, s.tray_shows
+    );
+    for t in &s.custom_themes {
+        text += &format!("rgbTheme={}|{:06X}|{:06X}\r\n", t.name, t.fans, t.gpu);
+    }
+    // Write then swap, so a power cut mid-save can't leave a damaged settings file.
+    let _held = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let temp = path().with_extension("txt.tmp");
+    if let Err(e) = std::fs::write(&temp, text).and_then(|_| std::fs::rename(&temp, path())) {
+        log(&format!("Could not save settings: {e}"));
+    }
+}
+
+/// Applies each controller's saved color (dimmed). Returns the errors; empty = success.
+pub fn apply_saved_rgb(wait: bool) -> String {
+    let s = load();
+    let mut errors = String::new();
+    if s.fans_rgb >= 0 {
+        errors += &fanctl_rgb::hw::apply(dim(s.fans_rgb, s.brightness) as u32, true, false, wait);
+    }
+    if s.gpu_rgb >= 0 {
+        errors += &fanctl_rgb::hw::apply(dim(s.gpu_rgb, s.brightness) as u32, false, true, wait);
+    }
+    errors
+}
+
+impl Settings {
+    /// Pushes the display preferences (corners, units) to the theme module.
+    pub fn apply_prefs(&self) {
+        crate::theme::set_prefs(self.rounded, self.fahrenheit);
+    }
+}

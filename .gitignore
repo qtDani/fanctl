@@ -1,0 +1,7 @@
+/target
+**/node_modules
+*.toml.tmp
+/installer/redist
+/installer/out
+/vendor/pawnio-modules/*.zip
+/crates/fanctl-ui/assets/icon-options

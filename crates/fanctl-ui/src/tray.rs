@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The tray icon: the only part that stays running (a few MB, no window, no renderer).
+//! Left click toggles the quick panel; right click shows a small menu. The icon follows
+//! the taskbar's light/dark theme and can show the CPU or GPU temperature as digits;
+//! the tooltip always shows both temperatures.
+use std::time::Duration;
+
+use fanctl_core::ipc::{Reply, Request, Snapshot};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG, WM_TIMER,
+};
+
+use crate::flyout::{closed_marker, tick_ms};
+use crate::{ipc, settings, sys, theme};
+
+const WHITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_white_32.rgba"));
+const BLACK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_black_32.rgba"));
+
+fn fan_icon(dark_taskbar: bool) -> Icon {
+    Icon::from_rgba(if dark_taskbar { WHITE } else { BLACK }.to_vec(), 32, 32).expect("tray icon")
+}
+
+/// The tray's icon size in pixels at the current display scale (16 at 100%).
+fn tray_px() -> i32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) }.clamp(16, 64)
+}
+
+/// Digits drawn with GDI (Segoe UI Bold, grayscale anti-aliasing) at the exact tray size,
+/// as large as they fit.
+fn text_icon(text: &str, dark_taskbar: bool) -> Option<Icon> {
+    use windows_sys::Win32::Foundation::{RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let size = tray_px();
+    let wtext: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = size;
+        bmi.bmiHeader.biHeight = -size; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old_bmp = SelectObject(dc, bmp);
+        SetTextColor(dc, 0x00FF_FFFF);
+        SetBkMode(dc, TRANSPARENT as _);
+
+        // Largest font whose text fits the icon width.
+        let face = sys::wide("Segoe UI");
+        let mut font = std::ptr::null_mut();
+        let mut height = size + 2;
+        while height > size / 2 {
+            let f = CreateFontW(-height, 0, 0, 0, FW_BOLD as _, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (DEFAULT_PITCH | FF_DONTCARE) as _, face.as_ptr());
+            let prev = SelectObject(dc, f);
+            let mut ext = SIZE { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, wtext.as_ptr(), wtext.len() as i32, &mut ext);
+            if ext.cx <= size {
+                font = f;
+                break;
+            }
+            SelectObject(dc, prev);
+            DeleteObject(f);
+            height -= 1;
+        }
+        let mut rc = RECT { left: 0, top: 0, right: size, bottom: size };
+        let mut buf = wtext.clone();
+        DrawTextW(dc, buf.as_mut_ptr(), buf.len() as i32, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        GdiFlush();
+
+        // White-on-black coverage becomes alpha; the color follows the taskbar.
+        let px = std::slice::from_raw_parts(bits as *const u8, (size * size * 4) as usize);
+        let fg: u8 = if dark_taskbar { 255 } else { 0x1B };
+        let mut rgba = Vec::with_capacity(px.len());
+        for p in px.chunks_exact(4) {
+            let a = p[0].max(p[1]).max(p[2]);
+            rgba.extend_from_slice(&[fg, fg, fg, a]);
+        }
+
+        SelectObject(dc, old_bmp);
+        if !font.is_null() {
+            DeleteObject(font);
+        }
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        Icon::from_rgba(rgba, size as u32, size as u32).ok()
+    }
+}
+
+fn toggle_flyout() {
+    if let Some(h) = sys::find_window(sys::FLYOUT_TITLE) {
+        sys::close_window(h);
+        return;
+    }
+    // The click that brought us here may have just closed the panel by taking its focus.
+    let closed_at = std::fs::read_to_string(closed_marker()).ok().and_then(|s| s.trim().parse::<u64>().ok());
+    if closed_at.is_some_and(|t| tick_ms().saturating_sub(t) < 400) {
+        return;
+    }
+    let _ = sys::spawn_self(&["--flyout"]);
+}
+
+fn snapshot() -> Option<Snapshot> {
+    match ipc::call(&Request::Snapshot) {
+        Ok(Reply::Snapshot(s)) => Some(s),
+        _ => None,
+    }
+}
+
+fn sensor(s: &Option<Snapshot>, id: &str) -> Option<f32> {
+    s.as_ref()?.sensors.iter().find(|x| x.id == id)?.celsius
+}
+
+fn tooltip(s: &Option<Snapshot>) -> String {
+    if s.is_none() {
+        return "fanctl · service not running".into();
+    }
+    let mut parts = vec!["fanctl".to_owned()];
+    if let Some(c) = sensor(s, "cpu.tctl") {
+        parts.push(format!("CPU {}", theme::temp(c)));
+    }
+    if let Some(g) = sensor(s, "gpu0.core") {
+        parts.push(format!("GPU {}", theme::temp(g)));
+    }
+    parts.join(" · ")
+}
+
+/// What the icon should show right now: None = the fan icon, Some(text) = digits.
+fn icon_text(shows: &str, s: &Option<Snapshot>) -> Option<String> {
+    let id = match shows {
+        "cpu" => "cpu.tctl",
+        "gpu" => "gpu0.core",
+        _ => return None,
+    };
+    sensor(s, id).map(|c| format!("{:.0}", theme::temp_val(c)))
+}
+
+pub fn run(apply_rgb: bool) {
+    let Some(_one) = sys::SingleInstance::acquire(r"Local\fanctl.tray") else { return };
+    // Per-monitor DPI awareness, so temperature digits are drawn at the tray's real size.
+    unsafe {
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    let prefs = settings::load();
+    prefs.apply_prefs();
+    // Keep the login entry pointing at this copy (e.g. after the installer moved it).
+    sys::set_autostart(prefs.start_at_login);
+    if apply_rgb && prefs.rgb_at_login {
+        // At login the USB controller and the NVIDIA driver may need a moment; apply waits for them.
+        std::thread::spawn(|| settings::apply_saved_rgb(true));
+    }
+
+    let open = MenuItem::new("Open fanctl", true, None);
+    let lighting = MenuItem::new("Lighting", true, None);
+    let prefs_item = MenuItem::new("Settings", true, None);
+    let quit = MenuItem::new("Hide icon", true, None);
+    let menu = Menu::new();
+    let _ = menu.append_items(&[&open, &lighting, &prefs_item, &PredefinedMenuItem::separator(), &quit]);
+    let (open_id, lighting_id, prefs_id, quit_id) = (open.id().clone(), lighting.id().clone(), prefs_item.id().clone(), quit.id().clone());
+
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        if e.id == open_id {
+            let _ = sys::spawn_self(&[]);
+        } else if e.id == lighting_id {
+            let _ = sys::spawn_self(&["--tab=rgb"]);
+        } else if e.id == prefs_id {
+            let _ = sys::spawn_self(&["--tab=settings"]);
+        } else if e.id == quit_id {
+            // Only the icon goes away; the service keeps controlling the fans.
+            unsafe { PostQuitMessage(0) };
+        }
+    }));
+    TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            toggle_flyout();
+        }
+    }));
+
+    let snap = snapshot();
+    let mut dark = theme::taskbar_is_dark();
+    let mut shown = icon_text(&prefs.tray_shows, &snap);
+    let first = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
+    let Ok(tray) = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip(tooltip(&snap))
+        .with_icon(first)
+        .build()
+    else {
+        return;
+    };
+
+    // Every 3 s: follow the taskbar theme and settings, refresh the temperatures.
+    unsafe { SetTimer(std::ptr::null_mut(), 0, 3000, None) };
+    let mut msg: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        if msg.message == WM_TIMER && msg.hwnd.is_null() {
+            let prefs = settings::load();
+            prefs.apply_prefs();
+            let snap = snapshot();
+            let now_dark = theme::taskbar_is_dark();
+            let text = icon_text(&prefs.tray_shows, &snap);
+            if now_dark != dark || text != shown {
+                dark = now_dark;
+                shown = text;
+                let icon = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
+                let _ = tray.set_icon(Some(icon));
+            }
+            let _ = tray.set_tooltip(Some(tooltip(&snap)));
+            continue;
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    drop(tray);
+    std::thread::sleep(Duration::from_millis(50));
+}
