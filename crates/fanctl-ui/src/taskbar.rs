@@ -15,6 +15,7 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, W
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::monitors::{self, Monitor};
 use crate::sys::wide;
 
 const CLASS: &str = "fanctl.taskbar";
@@ -46,26 +47,36 @@ impl Dock {
 
 pub struct Badges {
     docks: Vec<Dock>,
+    /// The monitors, looked up again every few seconds (they rarely change).
+    monitors: Vec<Monitor>,
+    listed: Option<std::time::Instant>,
 }
 
 impl Badges {
     pub fn new() -> Self {
-        Self { docks: Vec::new() }
+        Self { docks: Vec::new(), monitors: Vec::new(), listed: None }
     }
 
-    /// Shows `texts` as badges (none = hidden) on the main taskbar, the other monitors'
-    /// taskbars or all of them (`on` = "main", "others" or "all").
+    /// Shows `texts` as badges (none = hidden) on the taskbars of the monitors `on` asks for
+    /// (the `taskbarOn` setting, see `monitors::wanted`).
     /// Returns false when no taskbar could take them.
     pub fn update(&mut self, texts: &[String], dark: bool, rounded: bool, on: &str) -> bool {
         if texts.is_empty() {
             self.clear();
             return true;
         }
-        let targets: Vec<(HWND, bool)> = taskbars().into_iter().filter(|(_, main)| match on {
-            "others" => !main,
-            "all" => true,
-            _ => *main,
-        }).collect();
+        if self.listed.is_none_or(|t| t.elapsed().as_secs() >= 5) {
+            self.monitors = monitors::list();
+            self.listed = Some(std::time::Instant::now());
+        }
+        let mons = &self.monitors;
+        let targets: Vec<(HWND, bool)> = monitors::taskbars()
+            .into_iter()
+            .filter(|(t, main)| match monitors::of_window(*t, mons) {
+                Some(m) => monitors::wanted(on, m),
+                None => *main && on == "main",
+            })
+            .collect();
         // Taskbars that went away (monitor unplugged, Explorer restarted) or aren't wanted.
         self.docks.retain_mut(|d| {
             let keep = targets.iter().any(|(t, _)| *t == d.taskbar) && unsafe { IsWindow(d.hwnd) != 0 && GetParent(d.hwnd) == d.taskbar };
@@ -109,27 +120,6 @@ impl Drop for Badges {
     fn drop(&mut self) {
         self.clear();
     }
-}
-
-/// Every taskbar: (window, is the main one).
-fn taskbars() -> Vec<(HWND, bool)> {
-    let mut out = Vec::new();
-    unsafe {
-        let main = FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null());
-        if !main.is_null() {
-            out.push((main, true));
-        }
-        let class = wide("Shell_SecondaryTrayWnd");
-        let mut prev: HWND = std::ptr::null_mut();
-        loop {
-            prev = FindWindowExW(std::ptr::null_mut(), prev, class.as_ptr(), std::ptr::null());
-            if prev.is_null() {
-                break;
-            }
-            out.push((prev, false));
-        }
-    }
-    out
 }
 
 /// Draws (if needed) and positions one dock. False when its taskbar can't take badges.

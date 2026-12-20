@@ -18,6 +18,7 @@ egui = "0.34"
 egui_software_backend = "0.0.3"
 tray-icon = "0.21"
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Globalization",

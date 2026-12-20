@@ -17,6 +17,7 @@ mod fans;
 mod home;
 mod flyout;
 mod ipc;
+mod monitors;
 mod prefs;
 mod profiles;
 mod rgb;

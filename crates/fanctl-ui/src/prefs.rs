@@ -10,6 +10,7 @@ use crate::ipc::IpcError;
 use crate::profiles::PROFILES;
 use crate::theme::{self, st, Th, ACCENTS, PALETTES};
 use crate::wizard::Wizard;
+use crate::monitors::{self, Monitor};
 use crate::{settings, sys};
 
 const SECTIONS: [&str; 6] = ["General", "Appearance", "Fan control", "Backup", "Service", "About"];
@@ -63,6 +64,14 @@ impl App {
         ui.allocate_rect(full, Sense::hover());
     }
 
+    /// The monitors, looked up again every couple of seconds while Settings is open.
+    fn monitor_list(&mut self) -> Vec<Monitor> {
+        if self.monitors.as_ref().is_none_or(|(t, _)| t.elapsed().as_secs() >= 2) {
+            self.monitors = Some((std::time::Instant::now(), monitors::list()));
+        }
+        self.monitors.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
+    }
+
     fn save_prefs(&mut self, ctx: &egui::Context) {
         self.home.rgb.save();
         self.restyle(ctx);
@@ -72,6 +81,7 @@ impl App {
     fn general(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let th = self.th;
+        let mons = self.monitor_list();
         let s = &mut self.home.rgb.s;
         if theme::toggle_row(ui, &th, "Start with Windows", "Puts the Fanctl icon in the tray at login (a few MB of memory)", &mut s.start_at_login) {
             sys::set_autostart(s.start_at_login);
@@ -90,14 +100,14 @@ impl App {
             s.tray_shows = opts[i].into();
             settings::save(s);
         }
-        if s.tray_shows != "icon" {
-            let places = ["main", "others", "all"];
-            let mut i = places.iter().position(|o| *o == s.taskbar_on).unwrap_or(0);
-            if theme::segmented(ui, &th, 400.0, &["Main monitor", "Other monitors", "All monitors"], &mut i) {
-                s.taskbar_on = places[i].into();
+        if s.tray_shows != "icon" && !mons.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Show them on").font(theme::semibold(13.5)));
+            if let Some(on) = monitor_picker(ui, &th, &mons, &s.taskbar_on) {
+                s.taskbar_on = on;
                 settings::save(s);
             }
-            theme::muted(ui, &th, "On other monitors they sit next to the clock, and stay visible while a game is fullscreen on the main one.");
+            theme::muted(ui, &th, "Click a monitor to show or hide them on its taskbar. On other monitors they sit next to the clock, so they stay visible while a game is fullscreen on the main one.");
         }
         theme::muted(ui, &th, "Needs the tray icon (Start with Windows). The taskbar picks up the change within a second.");
 
@@ -430,6 +440,65 @@ fn slider(ui: &mut Ui, th: &Th, w: f32, label: &str, v: &mut f32, range: std::op
         r.drag_stopped() || (r.changed() && !r.dragged())
     })
     .inner
+}
+
+/// The monitors laid out as in Windows' display settings; the ones with badges are
+/// highlighted, with a little taskbar. Returns the new `taskbarOn` value after a click.
+fn monitor_picker(ui: &mut Ui, th: &Th, mons: &[Monitor], on: &str) -> Option<String> {
+    let min_x = mons.iter().map(|m| m.rect[0]).min()?;
+    let min_y = mons.iter().map(|m| m.rect[1]).min()?;
+    let max_x = mons.iter().map(|m| m.rect[2]).max()?;
+    let max_y = mons.iter().map(|m| m.rect[3]).max()?;
+    let (dw, dh) = ((max_x - min_x).max(1) as f32, (max_y - min_y).max(1) as f32);
+    let scale = (ui.available_width().min(480.0) / dw).min(170.0 / dh);
+    let (area, _) = ui.allocate_exact_size(vec2(dw * scale, dh * scale), Sense::hover());
+    let at = |x: i32, y: i32| area.min + vec2((x - min_x) as f32 * scale, (y - min_y) as f32 * scale);
+    let mut clicked = None;
+    for (i, m) in mons.iter().enumerate() {
+        let r = Rect::from_min_max(at(m.rect[0], m.rect[1]), at(m.rect[2], m.rect[3])).shrink(3.0);
+        let here = m.has_taskbar && monitors::wanted(on, m);
+        let sense = if m.has_taskbar { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(r, ui.id().with(("monitor", i)), sense);
+        let p = ui.painter();
+        let fill = if here { th.accent.gamma_multiply(0.22) } else if resp.hovered() && m.has_taskbar { th.field } else { th.surface };
+        let stroke = if here { st(2.0, th.accent) } else { st(1.0, th.border) };
+        p.rect(r, theme::rad(), fill, stroke, StrokeKind::Inside);
+        // A little taskbar along the bottom, with the badges when they're shown there.
+        if m.has_taskbar {
+            let bar = Rect::from_min_max(pos2(r.left() + 2.0, r.bottom() - 10.0), pos2(r.right() - 2.0, r.bottom() - 2.0));
+            p.rect_filled(bar, theme::rad() / 2.0, th.bg);
+            if here {
+                for k in 0..2 {
+                    let x = bar.right() - 14.0 - (k as f32) * 13.0;
+                    p.rect_filled(Rect::from_min_size(pos2(x - 11.0, bar.top() + 2.0), vec2(11.0, 4.0)), 1.0, th.accent);
+                }
+            }
+        }
+        let size = format!("{}×{}", m.rect[2] - m.rect[0], m.rect[3] - m.rect[1]);
+        let mut text = format!("{}\n{size}", m.name);
+        if m.primary {
+            text += "\nMain";
+        }
+        if !m.has_taskbar {
+            text += "\nNo taskbar";
+        }
+        let color = if m.has_taskbar { th.text } else { th.muted };
+        let galley = p.layout(text, FontId::proportional(12.0), color, (r.width() - 10.0).max(20.0));
+        p.galley(r.center() - galley.size() / 2.0 - vec2(0.0, 5.0), galley, color);
+        let tip = if m.has_taskbar {
+            "Click to show or hide the temperatures on this monitor's taskbar"
+        } else {
+            "This monitor has no taskbar. Windows Settings → Personalization → Taskbar → Taskbar behaviors → Show my taskbar on all displays"
+        };
+        let resp = resp.on_hover_text(tip);
+        if m.has_taskbar {
+            resp.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            clicked = Some(i);
+        }
+    }
+    clicked.and_then(|i| monitors::toggled(on, mons, i))
 }
 
 fn gap(ui: &mut Ui) {

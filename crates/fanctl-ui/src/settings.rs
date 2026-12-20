@@ -35,7 +35,8 @@ pub struct Settings {
     pub fahrenheit: bool,
     /// Temperatures on the taskbar: "icon" (none, just the fan icon), "cpu", "gpu" or "both".
     pub tray_shows: String,
-    /// Which taskbars get the temperature badges: "main", "others" or "all".
+    /// Which taskbars get the temperature badges: "main", "others", "all" or
+    /// "pick:<monitor>|<monitor>…" (see monitors.rs).
     pub taskbar_on: String,
     pub custom_themes: Vec<RgbTheme>,
 }
@@ -104,7 +105,7 @@ pub fn load() -> Settings {
             "uiScale" => value.parse::<u32>().map(|v| s.ui_scale = v.clamp(80, 150)).is_ok(),
             "tempUnit" => { s.fahrenheit = value == "f"; true }
             "trayShows" => { if ["icon", "cpu", "gpu", "both"].contains(&value) { s.tray_shows = value.into(); } true }
-            "taskbarOn" => { if ["main", "others", "all"].contains(&value) { s.taskbar_on = value.into(); } true }
+            "taskbarOn" => { if ["main", "others", "all"].contains(&value) || value.starts_with("pick:") { s.taskbar_on = value.into(); } true }
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();
                 match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {

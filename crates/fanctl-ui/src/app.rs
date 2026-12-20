@@ -29,6 +29,8 @@ pub struct App {
     pub(crate) prefs_msg: Option<(String, bool)>,
     /// Motherboard fan tuning being dragged in Settings (saved when the slider is released).
     pub(crate) tune: Option<crate::fans::Tuning>,
+    /// The monitors for Settings → General, and when they were looked up.
+    pub(crate) monitors: Option<(Instant, Vec<crate::monitors::Monitor>)>,
 }
 
 impl App {
@@ -58,6 +60,7 @@ impl App {
             confirm_preset: None,
             prefs_msg: None,
             tune: None,
+            monitors: None,
         }
     }
 
