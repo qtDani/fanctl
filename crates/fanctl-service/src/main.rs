@@ -53,14 +53,14 @@ fn main() {
             run_runtime(tx, rx);
         }
         Some("install") => match svc::install() {
-            Ok(()) => println!("fanctl service installed and started"),
+            Ok(()) => println!("Fanctl service installed and started"),
             Err(e) => {
                 eprintln!("install failed: {e} (run as Administrator?)");
                 std::process::exit(1);
             }
         },
         Some("uninstall") => match svc::uninstall() {
-            Ok(()) => println!("fanctl service removed"),
+            Ok(()) => println!("Fanctl service removed"),
             Err(e) => {
                 eprintln!("uninstall failed: {e}");
                 std::process::exit(1);

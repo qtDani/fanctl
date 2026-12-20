@@ -22,6 +22,7 @@ mod profiles;
 mod rgb;
 mod settings;
 mod sys;
+mod taskbar;
 mod theme;
 mod tray;
 mod wizard;

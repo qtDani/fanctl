@@ -7,6 +7,23 @@ use std::path::{Path, PathBuf};
 
 const APP_COLOR: &str = "#FFFFFF";
 
+const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+</assembly>
+"#;
+
 fn render(svg: &str, color: &str, size: u32) -> resvg::tiny_skia::Pixmap {
     let svg = svg.replace("currentColor", color);
     let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).expect("valid icon.svg");
@@ -56,7 +73,12 @@ fn main() {
 
     let ico_path = out.join("fanctl.ico");
     std::fs::write(&ico_path, ico(&svg, &[16, 20, 24, 32, 40, 48, 64, 128, 256])).unwrap();
+    // Declares Windows 10/11 support. Without it Windows treats fanctl as a Vista-era app,
+    // which can't have the transparent child window the taskbar badges need (taskbar.rs).
+    let manifest_path = out.join("fanctl.manifest");
+    std::fs::write(&manifest_path, MANIFEST).unwrap();
     let rc = out.join("fanctl.rc");
-    std::fs::write(&rc, format!("1 ICON \"{}\"\n", ico_path.display().to_string().replace('\\', "/"))).unwrap();
+    let rc_path = |p: &Path| p.display().to_string().replace('\\', "/");
+    std::fs::write(&rc, format!("1 ICON \"{}\"\n1 24 \"{}\"\n", rc_path(&ico_path), rc_path(&manifest_path))).unwrap();
     embed_resource::compile(Path::new(&rc), embed_resource::NONE).manifest_optional().unwrap();
 }

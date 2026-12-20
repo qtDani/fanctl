@@ -6,7 +6,6 @@ use fanctl_core::config::{FanConfig, FanMode};
 use fanctl_core::ipc::Snapshot;
 
 use crate::fans::{self, group_ids, group_state, FansTab};
-use crate::profiles::fan_label;
 use crate::rgb::RgbTab;
 use crate::theme::{self, rgb, st, Th};
 
@@ -20,6 +19,7 @@ pub enum Light {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Sel {
     Fan(usize),
+    NewFan,
     Light(Light),
 }
 
@@ -68,6 +68,17 @@ impl Home {
                 }
                 None => service_down(ui, th),
             },
+            Sel::NewFan => match snap {
+                Some(s) if self.fans.cfg.is_some() => {
+                    if let Some(i) = self.fans.new_fan_panel(ui, th, s) {
+                        self.sel = Sel::Fan(i);
+                    }
+                }
+                Some(_) => {
+                    ui.label(RichText::new("Loading…").color(th.muted));
+                }
+                None => service_down(ui, th),
+            },
             Sel::Light(l) => self.light_panel(ui, th, l, right),
         });
         ui.allocate_rect(full, Sense::hover());
@@ -98,20 +109,15 @@ impl Home {
                         theme::muted(ui, th, "No fans set up yet.");
                     }
                     ui.add_space(6.0);
-                    let used: Vec<String> = cfg.fans.iter().flat_map(group_ids).collect();
-                    let free: Vec<String> = s.fans.iter().map(|f| f.id.clone()).filter(|id| !used.contains(id)).collect();
-                    if !free.is_empty() {
-                        let mut add = None;
-                        egui::ComboBox::from_id_salt("add-fan").width(ui.available_width()).selected_text("+ Add fan…").show_ui(ui, |ui| {
-                            for id in &free {
-                                if ui.selectable_label(false, fan_label(id)).clicked() {
-                                    add = Some(id.clone());
-                                }
-                            }
+                    let free = s.fans.iter().filter(|o| !cfg.fans.iter().flat_map(group_ids).any(|id| id == o.id)).count();
+                    if free > 0 {
+                        let sub = if free == 1 { "1 free output".to_owned() } else { format!("{free} free outputs") };
+                        let accent = th.accent;
+                        let r = row(ui, th, self.sel == Sel::NewFan, "Add fan", &sub, |p, c| {
+                            p.text(c, Align2::CENTER_CENTER, "+", FontId::proportional(22.0), accent);
                         });
-                        if let Some(id) = add {
-                            cfg.fans.push(FanConfig { id: id.clone(), name: fan_label(&id), mode: FanMode::Bios, min_duty: 20.0, start_duty: 40.0, allow_stop: false, linked: vec![] });
-                            self.sel = Sel::Fan(cfg.fans.len() - 1);
+                        if r.clicked() {
+                            self.sel = Sel::NewFan;
                         }
                     }
                 }
@@ -232,7 +238,7 @@ fn service_down(ui: &mut Ui, th: &Th) {
         ui.set_width(ui.available_width());
         ui.label(RichText::new("Fan control is paused").font(theme::semibold(18.0)));
         ui.add(egui::Label::new(
-            RichText::new("The fanctl service isn't running, so the fans follow the BIOS and the graphics card's own curve. Install or start it in Settings → Service.").color(th.muted),
+            RichText::new("The Fanctl service isn't running, so the fans follow the BIOS and the graphics card's own curve. Install or start it in Settings → Service.").color(th.muted),
         ).wrap());
     });
 }

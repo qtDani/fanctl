@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The tray icon: the only part that stays running (a few MB, no window, no renderer).
+//! The tray icon: the only part that stays running (a few MB, no renderer).
 //! Left click toggles the quick panel; right click shows a small menu. The icon follows
-//! the taskbar's light/dark theme and can show the CPU or GPU temperature as digits;
-//! the tooltip always shows both temperatures.
+//! the taskbar's light/dark theme; the tooltip always shows both temperatures. CPU and/or
+//! GPU temperatures can also sit on the taskbar as badges (taskbar.rs); if the taskbar
+//! can't take them, the icon shows the temperature as digits instead.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fanctl_core::ipc::{Reply, Request, Snapshot};
@@ -13,6 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::flyout::{closed_marker, tick_ms};
+use crate::taskbar::Badges;
 use crate::{ipc, settings, sys, theme};
 
 const WHITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_white_32.rgba"));
@@ -99,7 +103,22 @@ fn text_icon(text: &str, dark_taskbar: bool) -> Option<Icon> {
     }
 }
 
-fn toggle_flyout() {
+static EXIT: AtomicBool = AtomicBool::new(false);
+
+/// "Exit": closes the window and quick panel and stops the service, which hands every fan
+/// back to the BIOS and the graphics driver. Opening Fanctl starts it again.
+fn exit_everything() {
+    for title in [sys::MAIN_TITLE, sys::FLYOUT_TITLE] {
+        if let Some(h) = sys::find_window(title) {
+            sys::close_window(h);
+        }
+    }
+    if let Err(e) = sys::stop_service() {
+        fanctl_rgb::log::log(&format!("Exit: could not stop the service: {e}"));
+    }
+}
+
+pub(crate) fn toggle_flyout() {
     if let Some(h) = sys::find_window(sys::FLYOUT_TITLE) {
         sys::close_window(h);
         return;
@@ -125,9 +144,9 @@ fn sensor(s: &Option<Snapshot>, id: &str) -> Option<f32> {
 
 fn tooltip(s: &Option<Snapshot>) -> String {
     if s.is_none() {
-        return "fanctl · service not running".into();
+        return "Fanctl · service not running".into();
     }
-    let mut parts = vec!["fanctl".to_owned()];
+    let mut parts = vec!["Fanctl".to_owned()];
     if let Some(c) = sensor(s, "cpu.tctl") {
         parts.push(format!("CPU {}", theme::temp(c)));
     }
@@ -137,10 +156,21 @@ fn tooltip(s: &Option<Snapshot>) -> String {
     parts.join(" · ")
 }
 
-/// What the icon should show right now: None = the fan icon, Some(text) = digits.
+/// The badges to show on the taskbar, left to right ("CPU  53°", "GPU  37°").
+fn badge_texts(shows: &str, s: &Option<Snapshot>) -> Vec<String> {
+    let want: &[(&str, &str)] = match shows {
+        "cpu" => &[("CPU", "cpu.tctl")],
+        "gpu" => &[("GPU", "gpu0.core")],
+        "both" => &[("CPU", "cpu.tctl"), ("GPU", "gpu0.core")],
+        _ => &[],
+    };
+    want.iter().filter_map(|(label, id)| sensor(s, id).map(|c| format!("{label}  {}", theme::temp(c)))).collect()
+}
+
+/// Digits for the icon when the badges can't be shown: None = the fan icon.
 fn icon_text(shows: &str, s: &Option<Snapshot>) -> Option<String> {
     let id = match shows {
-        "cpu" => "cpu.tctl",
+        "cpu" | "both" => "cpu.tctl",
         "gpu" => "gpu0.core",
         _ => return None,
     };
@@ -163,13 +193,15 @@ pub fn run(apply_rgb: bool) {
         std::thread::spawn(|| settings::apply_saved_rgb(true));
     }
 
-    let open = MenuItem::new("Open fanctl", true, None);
+    let open = MenuItem::new("Open Fanctl", true, None);
     let lighting = MenuItem::new("Lighting", true, None);
     let prefs_item = MenuItem::new("Settings", true, None);
     let quit = MenuItem::new("Hide icon", true, None);
+    let exit = MenuItem::new("Exit (fans back to BIOS)", true, None);
     let menu = Menu::new();
-    let _ = menu.append_items(&[&open, &lighting, &prefs_item, &PredefinedMenuItem::separator(), &quit]);
-    let (open_id, lighting_id, prefs_id, quit_id) = (open.id().clone(), lighting.id().clone(), prefs_item.id().clone(), quit.id().clone());
+    let _ = menu.append_items(&[&open, &lighting, &prefs_item, &PredefinedMenuItem::separator(), &quit, &exit]);
+    let (open_id, lighting_id, prefs_id, quit_id, exit_id) =
+        (open.id().clone(), lighting.id().clone(), prefs_item.id().clone(), quit.id().clone(), exit.id().clone());
 
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if e.id == open_id {
@@ -181,6 +213,11 @@ pub fn run(apply_rgb: bool) {
         } else if e.id == quit_id {
             // Only the icon goes away; the service keeps controlling the fans.
             unsafe { PostQuitMessage(0) };
+        } else if e.id == exit_id {
+            // Everything stops (after the loop, once the badges are gone); opening Fanctl
+            // again turns it back on.
+            EXIT.store(true, Ordering::Relaxed);
+            unsafe { PostQuitMessage(0) };
         }
     }));
     TrayIconEvent::set_event_handler(Some(|e: TrayIconEvent| {
@@ -189,43 +226,68 @@ pub fn run(apply_rgb: bool) {
         }
     }));
 
-    let snap = snapshot();
+    // The service is polled on its own thread: this thread owns the taskbar badges, which
+    // share Explorer's input queue, so it must never wait on anything.
+    let latest: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(snapshot()));
+    {
+        let latest = latest.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let s = snapshot();
+            *latest.lock().unwrap_or_else(|e| e.into_inner()) = s;
+        });
+    }
+    let current = || latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+
+    let snap = current();
     let mut dark = theme::taskbar_is_dark();
-    let mut shown = icon_text(&prefs.tray_shows, &snap);
+    let mut badges = Badges::new();
+    let mut shown = if badges.update(&badge_texts(&prefs.tray_shows, &snap), dark, prefs.rounded, &prefs.taskbar_on) { None } else { icon_text(&prefs.tray_shows, &snap) };
+    let mut tip = tooltip(&snap);
     let first = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
     let Ok(tray) = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
-        .with_tooltip(tooltip(&snap))
+        .with_tooltip(&tip)
         .with_icon(first)
         .build()
     else {
         return;
     };
 
-    // Every 3 s: follow the taskbar theme and settings, refresh the temperatures.
-    unsafe { SetTimer(std::ptr::null_mut(), 0, 3000, None) };
+    // Every second: follow the taskbar (theme, position, Explorer restarts) and the settings,
+    // and show the latest temperatures.
+    unsafe { SetTimer(std::ptr::null_mut(), 0, 1000, None) };
     let mut msg: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
         if msg.message == WM_TIMER && msg.hwnd.is_null() {
             let prefs = settings::load();
             prefs.apply_prefs();
-            let snap = snapshot();
+            let snap = current();
             let now_dark = theme::taskbar_is_dark();
-            let text = icon_text(&prefs.tray_shows, &snap);
+            let on_taskbar = badges.update(&badge_texts(&prefs.tray_shows, &snap), now_dark, prefs.rounded, &prefs.taskbar_on);
+            let text = if on_taskbar { None } else { icon_text(&prefs.tray_shows, &snap) };
             if now_dark != dark || text != shown {
                 dark = now_dark;
                 shown = text;
                 let icon = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
                 let _ = tray.set_icon(Some(icon));
             }
-            let _ = tray.set_tooltip(Some(tooltip(&snap)));
+            let now_tip = tooltip(&snap);
+            if now_tip != tip {
+                tip = now_tip;
+                let _ = tray.set_tooltip(Some(&tip));
+            }
             continue;
         }
         unsafe {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+    }
+    drop(badges);
+    if EXIT.load(Ordering::Relaxed) {
+        exit_everything();
     }
     drop(tray);
     std::thread::sleep(Duration::from_millis(50));

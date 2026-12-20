@@ -1,4 +1,4 @@
-; fanctl installer (Inno Setup 6). Build with installer\build.ps1, which compiles the
+; Fanctl installer (Inno Setup 6). Build with installer\build.ps1, which compiles the
 ; release binaries, fetches the PawnIO setup and passes the version in.
 
 #ifndef AppVersion
@@ -7,9 +7,9 @@
 
 [Setup]
 AppId={{77FF34F2-599E-4764-8880-A12F26A00791}
-AppName=fanctl
+AppName=Fanctl
 AppVersion={#AppVersion}
-AppVerName=fanctl {#AppVersion}
+AppVerName=Fanctl {#AppVersion}
 AppPublisher=qtDani
 AppPublisherURL=https://github.com/qtDani/fanctl
 AppSupportURL=https://github.com/qtDani/fanctl/issues
@@ -25,14 +25,14 @@ OutputDir=out
 OutputBaseFilename=fanctl-{#AppVersion}-setup
 SetupIconFile=out\fanctl.ico
 UninstallDisplayIcon={app}\fanctl.exe
-UninstallDisplayName=fanctl
+UninstallDisplayName=Fanctl
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=no
 
 [Tasks]
-Name: "pawnio"; Description: "Install PawnIO (the signed driver fanctl uses to reach the motherboard fan chip)"; Check: not PawnIOInstalled
+Name: "pawnio"; Description: "Install PawnIO (the signed driver Fanctl uses to reach the motherboard fan chip)"; Check: not PawnIOInstalled
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
 
 [Files]
@@ -44,15 +44,15 @@ Source: "..\LICENSE-MPL-2.0"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "redist\PawnIO_setup.exe"; Flags: dontcopy noencryption
 
 [Icons]
-Name: "{autoprograms}\fanctl"; Filename: "{app}\fanctl.exe"
-Name: "{autodesktop}\fanctl"; Filename: "{app}\fanctl.exe"; Tasks: desktopicon
+Name: "{autoprograms}\Fanctl"; Filename: "{app}\fanctl.exe"
+Name: "{autodesktop}\Fanctl"; Filename: "{app}\fanctl.exe"; Tasks: desktopicon
 
 [Run]
 ; Re-register the service at this location (an older copy may point elsewhere), then start it.
 Filename: "{app}\fanctl-service.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; StatusMsg: "Setting up the fan control service..."
 Filename: "{app}\fanctl-service.exe"; Parameters: "install"; Flags: runhidden waituntilterminated; StatusMsg: "Starting the fan control service..."
 Filename: "{app}\fanctl.exe"; Parameters: "--tray --no-apply"; Flags: nowait runasoriginaluser; Check: WizardSilent
-Filename: "{app}\fanctl.exe"; Description: "Open fanctl"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\fanctl.exe"; Description: "Open Fanctl"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/f /im fanctl.exe"; Flags: runhidden waituntilterminated; RunOnceId: "CloseApp"
@@ -102,7 +102,7 @@ begin
     WizardForm.StatusLabel.Caption := 'Installing PawnIO...';
     ExtractTemporaryFile('PawnIO_setup.exe');
     if not Exec(ExpandConstant('{tmp}\PawnIO_setup.exe'), '-install -silent', '', SW_HIDE, ewWaitUntilTerminated, RC) or not PawnIOInstalled then
-      MsgBox('PawnIO could not be installed (code ' + IntToStr(RC) + '). fanctl will still control the graphics card fans; ' +
-             'for motherboard fans, install PawnIO from https://pawnio.eu and restart the fanctl service.', mbInformation, MB_OK);
+      MsgBox('PawnIO could not be installed (code ' + IntToStr(RC) + '). Fanctl will still control the graphics card fans; ' +
+             'for motherboard fans, install PawnIO from https://pawnio.eu and restart the Fanctl service.', mbInformation, MB_OK);
   end;
 end;

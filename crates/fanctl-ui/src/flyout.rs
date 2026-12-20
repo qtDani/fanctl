@@ -56,7 +56,7 @@ impl Flyout {
 
     fn frame(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        sys::window_corners_once(sys::FLYOUT_TITLE);
+        sys::style_window_once(sys::FLYOUT_TITLE, &self.th);
         // Close on Esc, or when focus moves elsewhere (like Windows' own flyouts).
         let focused = ctx.input(|i| i.viewport().focused).unwrap_or(false);
         if focused {
@@ -116,7 +116,7 @@ impl Flyout {
                         let (dot, text) = if snap.is_ok() { (th.good, "Fan control on") } else { (th.bad, "Service stopped") };
                         ui.label(RichText::new(format!("● {text}")).color(dot).small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Open fanctl").clicked() {
+                            if ui.button("Open Fanctl").clicked() {
                                 let _ = sys::spawn_self(&[]);
                                 self.close(&ctx, false);
                             }

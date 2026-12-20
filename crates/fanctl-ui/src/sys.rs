@@ -3,8 +3,8 @@ use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
 
-pub const MAIN_TITLE: &str = "fanctl";
-pub const FLYOUT_TITLE: &str = "fanctl · pannello";
+pub const MAIN_TITLE: &str = "Fanctl";
+pub const FLYOUT_TITLE: &str = "Fanctl · quick panel";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = "fanctl";
 
@@ -123,17 +123,22 @@ pub fn service_installed() -> bool {
 
 /// Runs `fanctl-service.exe <arg>` (next to this exe) elevated, with a UAC prompt, and waits.
 pub fn run_service_exe_elevated(arg: &str) -> Result<(), String> {
+    let svc = exe().with_file_name("fanctl-service.exe");
+    if !svc.exists() {
+        return Err(format!("{} not found", svc.display()));
+    }
+    run_elevated(&svc.to_string_lossy(), arg).map_err(|e| format!("fanctl-service {arg}: {e}"))
+}
+
+/// Runs `file params` elevated, with a UAC prompt, and waits for it.
+pub fn run_elevated(file: &str, params: &str) -> Result<(), String> {
     use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE};
     use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
-    let svc = exe().with_file_name("fanctl-service.exe");
-    if !svc.exists() {
-        return Err(format!("{} non trovato", svc.display()));
-    }
     let verb = wide("runas");
-    let file = wide(&svc.to_string_lossy());
-    let params = wide(arg);
+    let file = wide(file);
+    let params = wide(params);
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -142,7 +147,7 @@ pub fn run_service_exe_elevated(arg: &str) -> Result<(), String> {
     info.lpParameters = params.as_ptr();
     info.nShow = SW_HIDE;
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
-        return Err("richiesta di Windows annullata".into());
+        return Err("the Windows prompt was cancelled".into());
     }
     let mut code = 1u32;
     unsafe {
@@ -150,23 +155,81 @@ pub fn run_service_exe_elevated(arg: &str) -> Result<(), String> {
         GetExitCodeProcess(info.hProcess, &mut code);
         CloseHandle(info.hProcess);
     }
-    if code == 0 { Ok(()) } else { Err(format!("fanctl-service {arg}: codice di uscita {code}")) }
+    if code == 0 { Ok(()) } else { Err(format!("exit code {code}")) }
 }
 
-/// Square (Windows 10 look) or rounded window corners, following the app setting.
-pub fn set_window_corners(title: &str) -> bool {
-    use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND};
+/// Opens the fanctl service with `access`, runs `f` on it, closes it.
+fn with_service<T>(access: u32, f: impl FnOnce(windows_sys::Win32::System::Services::SC_HANDLE) -> T) -> Option<T> {
+    use windows_sys::Win32::System::Services::*;
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let svc = OpenServiceW(scm, wide("fanctl").as_ptr(), access);
+        let out = (!svc.is_null()).then(|| f(svc));
+        if !svc.is_null() {
+            CloseServiceHandle(svc);
+        }
+        CloseServiceHandle(scm);
+        out
+    }
+}
+
+pub fn service_running() -> bool {
+    use windows_sys::Win32::System::Services::*;
+    with_service(SERVICE_QUERY_STATUS, |svc| {
+        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        (unsafe { QueryServiceStatus(svc, &mut st) } != 0) && st.dwCurrentState != SERVICE_STOPPED
+    })
+    .unwrap_or(false)
+}
+
+/// Starts the service. The installer lets signed-in users do that, so there's no UAC prompt.
+pub fn start_service() -> bool {
+    use windows_sys::Win32::System::Services::*;
+    with_service(SERVICE_START, |svc| unsafe { StartServiceW(svc, 0, std::ptr::null()) } != 0).unwrap_or(false)
+}
+
+/// Stops the service: every fan goes back to the BIOS and the graphics driver. Falls back to
+/// a UAC prompt if this install doesn't let users stop it.
+pub fn stop_service() -> Result<(), String> {
+    use windows_sys::Win32::System::Services::*;
+    let sent = with_service(SERVICE_STOP, |svc| {
+        let mut st: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+        (unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut st) }) != 0
+    });
+    match sent {
+        Some(true) => Ok(()),
+        _ if !service_running() => Ok(()),
+        _ => run_elevated("sc.exe", "stop fanctl"),
+    }
+}
+
+/// Window chrome: rounded or square corners (the app setting), and a title bar in the app's
+/// light/dark background color so the window looks like one piece.
+pub fn style_window(title: &str, th: &crate::theme::Th) -> bool {
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+    };
     let Some(h) = find_window(title) else { return false };
-    let pref = if crate::theme::rounded() { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
-    unsafe { DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&pref as *const i32).cast(), 4) };
+    let round = if crate::theme::rounded() { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    let dark = i32::from(th.dark);
+    let [r, g, b, _] = th.bg.to_array();
+    let caption = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+    unsafe {
+        DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE as u32, (&round as *const i32).cast(), 4);
+        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&dark as *const i32).cast(), 4);
+        DwmSetWindowAttribute(h, DWMWA_CAPTION_COLOR as u32, (&caption as *const u32).cast(), 4);
+    }
     true
 }
 
-/// `set_window_corners` once per process, as soon as the window exists.
-pub fn window_corners_once(title: &str) {
+/// `style_window` once per process, as soon as the window exists.
+pub fn style_window_once(title: &str, th: &crate::theme::Th) {
     use std::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
-    if !DONE.load(Ordering::Relaxed) && set_window_corners(title) {
+    if !DONE.load(Ordering::Relaxed) && style_window(title, th) {
         DONE.store(true, Ordering::Relaxed);
     }
 }
@@ -181,7 +244,7 @@ pub fn setup_file_dialog(save: bool, default_name: &str) -> Option<std::path::Pa
     for (slot, c) in buf.iter_mut().zip(default_name.encode_utf16()) {
         *slot = c;
     }
-    let filter: Vec<u16> = "fanctl setup (*.toml)\0*.toml\0All files\0*.*\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = "Fanctl setup (*.toml)\0*.toml\0All files\0*.*\0\0".encode_utf16().collect();
     let ext = wide("toml");
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;

@@ -179,9 +179,9 @@ impl Wizard {
             }
         }
         let installed = sys::service_installed();
-        ui.label(RichText::new("Welcome to fanctl").font(theme::semibold(22.0)));
+        ui.label(RichText::new("Welcome to Fanctl").font(theme::semibold(22.0)));
         ui.add(egui::Label::new(RichText::new(
-            "fanctl uses a small Windows service to drive the fans, even when no window is open. \
+            "Fanctl uses a small Windows service to drive the fans, even when no window is open. \
              It is installed once and needs administrator permission.").color(th.muted)).wrap());
         note(ui, th, "If the service ever stops, the fans go back to the BIOS and graphics card settings on their own.", false);
         if let Some(e) = &self.error {

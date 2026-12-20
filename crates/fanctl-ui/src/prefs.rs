@@ -5,14 +5,14 @@ use fanctl_core::config::{Config, Fallback};
 use fanctl_core::ipc::Snapshot;
 
 use crate::app::App;
-use crate::fans::{gpu_present, normalize, with_preset};
+use crate::fans::{gpu_present, normalize, set_tuning, shared_tuning, with_preset, Tuning};
 use crate::ipc::IpcError;
 use crate::profiles::PROFILES;
 use crate::theme::{self, st, Th, ACCENTS, PALETTES};
 use crate::wizard::Wizard;
 use crate::{settings, sys};
 
-const SECTIONS: [&str; 6] = ["Appearance", "Startup & tray", "Fan control", "Backup", "Service", "About"];
+const SECTIONS: [&str; 6] = ["General", "Appearance", "Fan control", "Backup", "Service", "About"];
 
 impl App {
     pub(crate) fn settings_tab(&mut self, ui: &mut Ui, live: &Result<Snapshot, IpcError>) {
@@ -37,6 +37,7 @@ impl App {
                     self.prefs_msg = None;
                     self.confirm_preset = None;
                     self.confirm_remove = false;
+                    self.tune = None;
                 }
             }
         });
@@ -49,8 +50,8 @@ impl App {
                     ui.label(RichText::new(SECTIONS[self.prefs_section]).font(theme::semibold(20.0)));
                     ui.add_space(4.0);
                     match self.prefs_section {
-                        0 => self.appearance(ui),
-                        1 => self.startup(ui),
+                        0 => self.general(ui),
+                        1 => self.appearance(ui),
                         2 => self.fan_control(ui, live),
                         3 => self.backup(ui, live),
                         4 => self.service_section(ui, live),
@@ -67,24 +68,62 @@ impl App {
         self.restyle(ctx);
     }
 
+    // ---------------------------------------------------------------- general
+    fn general(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+        let th = self.th;
+        let s = &mut self.home.rgb.s;
+        if theme::toggle_row(ui, &th, "Start with Windows", "Puts the Fanctl icon in the tray at login (a few MB of memory)", &mut s.start_at_login) {
+            sys::set_autostart(s.start_at_login);
+            settings::save(s);
+        }
+        if theme::toggle_row(ui, &th, "Restore lighting at login", "Re-applies your colors after a restart", &mut s.rgb_at_login) {
+            settings::save(s);
+        }
+        theme::muted(ui, &th, "Fan curves always run, even without the tray icon: the service applies them.");
+
+        gap(ui);
+        title(ui, &th, "Temperatures on the taskbar", "Shown as small badges next to the tray icons, like the ones at the top of this window.");
+        let opts = ["icon", "cpu", "gpu", "both"];
+        let mut i = opts.iter().position(|o| *o == s.tray_shows).unwrap_or(0);
+        if theme::segmented(ui, &th, 400.0, &["Off", "CPU", "GPU", "CPU + GPU"], &mut i) {
+            s.tray_shows = opts[i].into();
+            settings::save(s);
+        }
+        if s.tray_shows != "icon" {
+            let places = ["main", "others", "all"];
+            let mut i = places.iter().position(|o| *o == s.taskbar_on).unwrap_or(0);
+            if theme::segmented(ui, &th, 400.0, &["Main monitor", "Other monitors", "All monitors"], &mut i) {
+                s.taskbar_on = places[i].into();
+                settings::save(s);
+            }
+            theme::muted(ui, &th, "On other monitors they sit next to the clock, and stay visible while a game is fullscreen on the main one.");
+        }
+        theme::muted(ui, &th, "Needs the tray icon (Start with Windows). The taskbar picks up the change within a second.");
+
+        gap(ui);
+        title(ui, &th, "Temperature unit", "Only changes how temperatures are shown.");
+        let mut i = usize::from(s.fahrenheit);
+        if theme::segmented(ui, &th, 200.0, &["°C", "°F"], &mut i) {
+            s.fahrenheit = i == 1;
+            self.save_prefs(&ctx);
+        }
+    }
+
     // ---------------------------------------------------------------- appearance
     fn appearance(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let th = self.th;
-        title(ui, &th, "Theme", "Follow Windows, or pick a look.");
+        title(ui, &th, "Theme", "The same light and dark colors as Windows 11.");
         let w = ((ui.available_width() - 16.0) / 3.0).min(190.0);
-        let mut ids: Vec<(&str, &str)> = vec![("system", "System")];
-        ids.extend(PALETTES.iter().map(|p| (p.id, p.name)));
         let mut picked = None;
-        for chunk in ids.chunks(3) {
-            ui.horizontal(|ui| {
-                for (id, name) in chunk {
-                    if app_theme_card(ui, &th, w, id, name, self.home.rgb.s.theme_mode == *id).clicked() {
-                        picked = Some(id.to_string());
-                    }
+        ui.horizontal(|ui| {
+            for (id, name) in [("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")] {
+                if app_theme_card(ui, &th, w, id, name, self.home.rgb.s.theme_mode == id).clicked() {
+                    picked = Some(id.to_string());
                 }
-            });
-        }
+            }
+        });
         if let Some(id) = picked {
             self.home.rgb.s.theme_mode = id;
             self.save_prefs(&ctx);
@@ -102,10 +141,10 @@ impl App {
         });
 
         gap(ui);
-        title(ui, &th, "Corners", "Square like Windows 10, or rounded like Windows 11.");
-        let mut i = usize::from(self.home.rgb.s.rounded);
-        if theme::segmented(ui, &th, 260.0, &["Square", "Rounded"], &mut i) {
-            self.home.rgb.s.rounded = i == 1;
+        title(ui, &th, "Corners", "Rounded like Windows 11, or square like Windows 10.");
+        let mut i = usize::from(!self.home.rgb.s.rounded);
+        if theme::segmented(ui, &th, 260.0, &["Rounded", "Square"], &mut i) {
+            self.home.rgb.s.rounded = i == 0;
             self.save_prefs(&ctx);
         }
 
@@ -117,38 +156,6 @@ impl App {
             self.home.rgb.s.ui_scale = SCALES[i];
             self.save_prefs(&ctx);
         }
-
-        gap(ui);
-        title(ui, &th, "Temperature unit", "Only changes how temperatures are shown.");
-        let mut i = usize::from(self.home.rgb.s.fahrenheit);
-        if theme::segmented(ui, &th, 200.0, &["°C", "°F"], &mut i) {
-            self.home.rgb.s.fahrenheit = i == 1;
-            self.save_prefs(&ctx);
-        }
-    }
-
-    // ---------------------------------------------------------------- startup & tray
-    fn startup(&mut self, ui: &mut Ui) {
-        let th = self.th;
-        let s = &mut self.home.rgb.s;
-        if theme::toggle_row(ui, &th, "Start with Windows", "Puts the fanctl icon in the tray at login (a few MB of memory)", &mut s.start_at_login) {
-            sys::set_autostart(s.start_at_login);
-            settings::save(s);
-        }
-        if theme::toggle_row(ui, &th, "Restore lighting at login", "Re-applies your colors after a restart", &mut s.rgb_at_login) {
-            settings::save(s);
-        }
-        theme::muted(ui, &th, "Fan curves always run, even without the tray icon: the service applies them.");
-
-        gap(ui);
-        title(ui, &th, "Tray icon shows", "Show a temperature as numbers instead of the fan icon. The tooltip always shows both.");
-        let opts = ["icon", "cpu", "gpu"];
-        let mut i = opts.iter().position(|o| *o == s.tray_shows).unwrap_or(0);
-        if theme::segmented(ui, &th, 360.0, &["Fan icon", "CPU temp", "GPU temp"], &mut i) {
-            s.tray_shows = opts[i].into();
-            settings::save(s);
-        }
-        theme::muted(ui, &th, "The tray picks up the change within a few seconds.");
     }
 
     // ---------------------------------------------------------------- fan control
@@ -161,7 +168,7 @@ impl App {
 
         let Some(saved) = self.home.fans.saved().cloned() else {
             gap(ui);
-            theme::muted(ui, &th, "The other options are available while the fanctl service is running.");
+            theme::muted(ui, &th, "The other options are available while the Fanctl service is running.");
             return;
         };
         let snap = live.as_ref().ok();
@@ -188,6 +195,9 @@ impl App {
         });
 
         gap(ui);
+        self.how_fans_react(ui, &saved);
+
+        gap(ui);
         title(ui, &th, "Update rate", "How often temperatures are read and fan speeds adjusted.");
         const RATES: [u32; 3] = [500, 1000, 2000];
         let mut i = RATES.iter().position(|&r| r == saved.poll_interval_ms).unwrap_or(1);
@@ -207,6 +217,59 @@ impl App {
         gap(ui);
         crate::fans::note(ui, &th, "When the service stops, or the PC goes to sleep, every fan goes back to the BIOS and the graphics card's own control.", false);
         self.message(ui);
+    }
+
+    /// Smoothing, hysteresis, minimum speed and stopping, for every fan at once.
+    fn how_fans_react(&mut self, ui: &mut Ui, saved: &Config) {
+        let th = self.th;
+        title(ui, &th, "How fans react", "Applies to every fan on a curve. Presets change the curves, never these.");
+        let mb = shared_tuning(saved, false);
+        let gpu = shared_tuning(saved, true);
+        if mb.is_none() && gpu.is_none() {
+            theme::muted(ui, &th, "No fan is on a curve yet.");
+            return;
+        }
+        let mut commit: Option<(bool, Tuning)> = None;
+
+        if let Some(base) = mb {
+            ui.add_space(2.0);
+            ui.label(RichText::new("Motherboard fans").font(theme::semibold(13.5)));
+            let mut t = self.tune.unwrap_or(base);
+            let mut done = false;
+            let w = ((ui.available_width() - 2.0 * 16.0) / 3.0).min(190.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                done |= slider(ui, &th, w, "Smoothing", &mut t.smoothing_s, 0.0..=30.0, 0.5, " s",
+                    "Averages the temperature over this many seconds, so short CPU spikes don't rev the fans.");
+                done |= slider(ui, &th, w, "Hysteresis", &mut t.hysteresis_c, 0.0..=8.0, 0.5, "°",
+                    "Fans speed up right away, but only slow down once the temperature has dropped this much. Stops them going up and down when the temperature hovers.");
+                done |= slider(ui, &th, w, "Minimum speed", &mut t.min_duty, 0.0..=60.0, 1.0, "%",
+                    "The fans never go below this.");
+            });
+            if theme::toggle_row(ui, &th, "Allow stopping", "A 0% point on the curve really stops the fan (otherwise it holds the minimum speed)", &mut t.allow_stop) {
+                done = true;
+            }
+            if t != base {
+                self.tune = Some(t);
+            }
+            if done && t != base {
+                commit = Some((false, t));
+            }
+        }
+
+        if let Some(base) = gpu {
+            ui.add_space(2.0);
+            ui.label(RichText::new("Graphics card").font(theme::semibold(13.5)));
+            let mut stop = base.allow_stop;
+            if theme::toggle_row(ui, &th, "Fans stop when cool", "Below the curve's 0% point the fans stop, like the card does on its own", &mut stop) {
+                commit = Some((true, Tuning { allow_stop: stop, min_duty: if stop { 0.0 } else { 30.0 }, ..base }));
+            }
+        }
+
+        if let Some((gpu, t)) = commit {
+            self.tune = None;
+            self.prefs_msg = self.home.fans.apply_global(|c: &mut Config| set_tuning(c, gpu, t)).err().map(|e| (format!("Could not save: {e}"), false));
+        }
     }
 
     // ---------------------------------------------------------------- backup
@@ -234,18 +297,18 @@ impl App {
                             Ok(()) => ("Imported. Your fans now use the loaded setup.".into(), true),
                             Err(e) => (format!("Could not save: {e}"), false),
                         },
-                        Err(e) => (format!("That file isn't a valid fanctl setup: {e}"), false),
+                        Err(e) => (format!("That file isn't a valid Fanctl setup: {e}"), false),
                     });
                 }
             }
         });
         if !running {
-            theme::muted(ui, &th, "Available while the fanctl service is running.");
+            theme::muted(ui, &th, "Available while the Fanctl service is running.");
         }
         self.message(ui);
 
         gap(ui);
-        title(ui, &th, "Folders", "Where fanctl keeps its files.");
+        title(ui, &th, "Folders", "Where Fanctl keeps its files.");
         ui.horizontal(|ui| {
             if ui.button("App settings & lighting").on_hover_text(fanctl_rgb::log::dir().display().to_string()).clicked() {
                 sys::open_path(&fanctl_rgb::log::dir());
@@ -274,7 +337,7 @@ impl App {
             });
             self.home.fans.reload();
         }
-        title(ui, &th, "fanctl service", "A small Windows service that drives the fans, even with no window open.");
+        title(ui, &th, "Fanctl service", "A small Windows service that drives the fans, even with no window open.");
         let (status, ok) = match live {
             Ok(_) => ("Running: your curves are active.", true),
             Err(IpcError::NotRunning) if sys::service_installed() => ("Installed but stopped.", false),
@@ -285,6 +348,13 @@ impl App {
         let busy = self.svc_job.is_some();
         ui.horizontal(|ui| {
             let installed = sys::service_installed();
+            if installed && matches!(live, Err(IpcError::NotRunning)) && ui.add_enabled(!busy, egui::Button::new("Start")).clicked() {
+                self.svc_msg = Some(if sys::start_service() {
+                    ("Starting…".into(), true)
+                } else {
+                    ("Could not start it. Try Reinstall.".into(), false)
+                });
+            }
             let label = if installed { "Reinstall" } else { "Install" };
             if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
                 let arg = if installed { "reinstall" } else { "install" };
@@ -323,7 +393,7 @@ impl App {
             let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
             theme::fan_icon(ui.painter(), rect.center(), 48.0, th.accent);
             ui.vertical(|ui| {
-                ui.label(RichText::new(format!("fanctl {}", env!("CARGO_PKG_VERSION"))).font(theme::semibold(18.0)));
+                ui.label(RichText::new(format!("Fanctl {}", env!("CARGO_PKG_VERSION"))).font(theme::semibold(18.0)));
                 ui.label(RichText::new("Fan curves and lighting for Windows, without a browser engine.").color(th.muted));
             });
         });
@@ -346,6 +416,20 @@ fn title(ui: &mut Ui, th: &Th, text: &str, sub: &str) {
     if !sub.is_empty() {
         ui.add(egui::Label::new(RichText::new(sub).color(th.muted).small()).wrap());
     }
+}
+
+/// A labelled slider. Returns true when an edit is finished (drag released, or a click/key).
+#[allow(clippy::too_many_arguments)]
+fn slider(ui: &mut Ui, th: &Th, w: f32, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, unit: &str, tip: &str) -> bool {
+    let fmt = |v: f32| if (v - v.round()).abs() < 0.01 { format!("{v:.0}") } else { format!("{v:.1}") };
+    ui.vertical(|ui| {
+        ui.set_width(w);
+        ui.label(RichText::new(format!("{label}  {}{unit}", fmt(*v))).small().color(th.muted)).on_hover_text(tip);
+        ui.spacing_mut().slider_width = w;
+        let r = ui.add(egui::Slider::new(v, range).step_by(step).show_value(false)).on_hover_text(tip);
+        r.drag_stopped() || (r.changed() && !r.dragged())
+    })
+    .inner
 }
 
 fn gap(ui: &mut Ui) {

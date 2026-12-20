@@ -7,7 +7,6 @@ use crate::sys::wide;
 
 pub struct Palette {
     pub id: &'static str,
-    pub name: &'static str,
     pub dark: bool,
     pub bg: u32,
     pub surface: u32,
@@ -19,15 +18,12 @@ pub struct Palette {
     pub bad: u32,
 }
 
+/// Windows 11's own neutral colors (the Settings app's background, cards and text), so the
+/// window body matches the title bar.
 #[rustfmt::skip]
-pub const PALETTES: [Palette; 7] = [
-    Palette { id: "light",    name: "Light",      dark: false, bg: 0xF5F5F7, surface: 0xFFFFFF, field: 0xFFFFFF, border: 0xC9C9CF, text: 0x1C1C1E, muted: 0x62626A, good: 0x147A42, bad: 0xC62828 },
-    Palette { id: "dark",     name: "Dark",       dark: true,  bg: 0x1C1C1E, surface: 0x2A2A2D, field: 0x333337, border: 0x48484D, text: 0xF2F2F4, muted: 0xA8A8AF, good: 0x6EDC9A, bad: 0xFF8A80 },
-    Palette { id: "black",    name: "Black",      dark: true,  bg: 0x000000, surface: 0x141416, field: 0x1C1C1F, border: 0x3A3A3F, text: 0xF5F5F5, muted: 0xA0A0A8, good: 0x6EDC9A, bad: 0xFF8A80 },
-    Palette { id: "midnight", name: "Midnight",   dark: true,  bg: 0x0F172A, surface: 0x1E293B, field: 0x273449, border: 0x475569, text: 0xF1F5F9, muted: 0xA3B1C6, good: 0x6EE7A8, bad: 0xFCA5A5 },
-    Palette { id: "forest",   name: "Forest",     dark: true,  bg: 0x14201A, surface: 0x1E2E26, field: 0x27392F, border: 0x47604F, text: 0xEAF3EC, muted: 0xA5BBAB, good: 0x7FE0A0, bad: 0xFF9C8F },
-    Palette { id: "plum",     name: "Plum",       dark: true,  bg: 0x1F1626, surface: 0x2D2136, field: 0x382A43, border: 0x5A4868, text: 0xF3ECF7, muted: 0xB8A9C2, good: 0x7FE0A0, bad: 0xFF9C8F },
-    Palette { id: "sand",     name: "Sand",       dark: false, bg: 0xF6F1E7, surface: 0xFFFBF2, field: 0xFFFBF2, border: 0xD3C8B2, text: 0x2B2418, muted: 0x6B5F4B, good: 0x1F6B3A, bad: 0xB3261E },
+pub const PALETTES: [Palette; 2] = [
+    Palette { id: "light", dark: false, bg: 0xF3F3F3, surface: 0xFBFBFB, field: 0xF0F0F0, border: 0xDCDCDC, text: 0x1B1B1B, muted: 0x5F5F5F, good: 0x0F7B0F, bad: 0xC42B1C },
+    Palette { id: "dark",  dark: true,  bg: 0x202020, surface: 0x2B2B2B, field: 0x343434, border: 0x3D3D3D, text: 0xFFFFFF, muted: 0xA8A8A8, good: 0x6CCB5F, bad: 0xFF99A4 },
 ];
 
 pub const ACCENTS: [(u32, &str); 5] =
@@ -36,7 +32,7 @@ pub const ACCENTS: [(u32, &str); 5] =
 // ---------------------------------------------------------------- display preferences
 // Process-wide, set from settings.txt at startup and whenever the user changes them.
 use std::sync::atomic::{AtomicBool, Ordering};
-static ROUNDED: AtomicBool = AtomicBool::new(false);
+static ROUNDED: AtomicBool = AtomicBool::new(true);
 static FAHRENHEIT: AtomicBool = AtomicBool::new(false);
 
 pub fn set_prefs(rounded: bool, fahrenheit: bool) {
@@ -44,18 +40,19 @@ pub fn set_prefs(rounded: bool, fahrenheit: bool) {
     FAHRENHEIT.store(fahrenheit, Ordering::Relaxed);
 }
 
+/// Rounded corners like Windows 11 (the default), or square like Windows 10.
 pub fn rounded() -> bool {
     ROUNDED.load(Ordering::Relaxed)
 }
 
-/// Corner radius for controls: square (Windows 10 look, the default) or rounded.
+/// Corner radius for controls (Windows 11: 4 px on buttons, inputs, badges).
 pub fn rad() -> f32 {
-    if rounded() { 6.0 } else { 0.0 }
+    if rounded() { 4.0 } else { 0.0 }
 }
 
-/// Corner radius for cards and panels.
+/// Corner radius for cards and panels (Windows 11: 8 px on cards, flyouts, windows).
 pub fn rad_card() -> f32 {
-    if rounded() { 10.0 } else { 0.0 }
+    if rounded() { 8.0 } else { 0.0 }
 }
 
 /// A temperature value in the chosen unit (stored values are always °C).
@@ -134,9 +131,15 @@ pub fn taskbar_is_dark() -> bool {
     reg_dword("SystemUsesLightTheme") != Some(1)
 }
 
+/// "system" follows Windows; "light" is light; anything else (including the old color
+/// themes) is dark.
 fn palette_for(mode: &str) -> &'static Palette {
-    let id = if mode == "system" { if system_is_dark() { "dark" } else { "light" } } else { mode };
-    PALETTES.iter().find(|p| p.id == id).unwrap_or(&PALETTES[1])
+    let dark = match mode {
+        "system" => system_is_dark(),
+        "light" | "sand" => false,
+        _ => true,
+    };
+    &PALETTES[usize::from(dark)]
 }
 
 pub fn resolve(mode: &str, accent: usize) -> Th {
@@ -166,6 +169,7 @@ pub fn apply_style(ctx: &egui::Context, th: &Th) {
     v.selection.bg_fill = th.accent;
     v.selection.stroke = st(1.0, Color32::WHITE);
     v.slider_trailing_fill = true;
+    v.handle_shape = if rounded() { egui::style::HandleShape::Circle } else { egui::style::HandleShape::Rect { aspect_ratio: 0.75 } };
     v.text_cursor.stroke = st(1.5, th.accent);
     let r = CornerRadius::same(rad() as u8);
     for (w, fill, stroke) in [

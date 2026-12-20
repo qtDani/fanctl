@@ -78,7 +78,7 @@ pub fn install() -> windows_service::Result<()> {
     let exe = std::env::current_exe().expect("current exe path");
     let info = ServiceInfo {
         name: SERVICE_NAME.into(),
-        display_name: "fanctl fan control".into(),
+        display_name: "Fanctl fan control".into(),
         service_type: SERVICE_TYPE,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
@@ -92,7 +92,7 @@ pub fn install() -> windows_service::Result<()> {
         &info,
         ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
     )?;
-    svc.set_description("Applies fanctl fan curves. Hands fans back to BIOS/GPU control when stopped.")?;
+    svc.set_description("Applies Fanctl fan curves. Hands fans back to BIOS/GPU control when stopped.")?;
     // If it ever crashes, restart it (the crash-recovery snapshot restores BIOS state first).
     svc.update_failure_actions(ServiceFailureActions {
         reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
@@ -104,8 +104,24 @@ pub fn install() -> windows_service::Result<()> {
             ServiceAction { action_type: ServiceActionType::Restart, delay: Duration::from_secs(30) },
         ]),
     })?;
+    allow_users_to_start_and_stop();
     svc.start(&[] as &[&str])?;
     Ok(())
+}
+
+/// Windows' default service permissions, plus start (RP) and stop (WP) for signed-in users,
+/// so "Exit" in the tray and opening Fanctl again work without a UAC prompt. Installing,
+/// changing or removing the service still needs an administrator.
+const SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPWPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
+
+fn allow_users_to_start_and_stop() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    match std::process::Command::new("sc.exe").args(["sdset", SERVICE_NAME, SDDL]).creation_flags(CREATE_NO_WINDOW).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => log!("sc sdset failed: {}", String::from_utf8_lossy(&o.stdout).trim()),
+        Err(e) => log!("sc sdset failed: {e}"),
+    }
 }
 
 pub fn uninstall() -> windows_service::Result<()> {

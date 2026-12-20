@@ -27,6 +27,8 @@ pub struct App {
     pub(crate) prefs_section: usize,
     pub(crate) confirm_preset: Option<usize>,
     pub(crate) prefs_msg: Option<(String, bool)>,
+    /// Motherboard fan tuning being dragged in Settings (saved when the slider is released).
+    pub(crate) tune: Option<crate::fans::Tuning>,
 }
 
 impl App {
@@ -55,10 +57,11 @@ impl App {
             prefs_section: 0,
             confirm_preset: None,
             prefs_msg: None,
+            tune: None,
         }
     }
 
-    /// Re-applies theme, accent, corners, units and UI size after a settings change.
+    /// Re-applies theme, accent, units and UI size after a settings change.
     pub(crate) fn restyle(&mut self, ctx: &egui::Context) {
         let s = &self.home.rgb.s;
         s.apply_prefs();
@@ -66,11 +69,11 @@ impl App {
         self.home.rgb.th = self.th;
         theme::apply_style(ctx, &self.th);
         ctx.set_zoom_factor(s.ui_scale as f32 / 100.0);
-        sys::set_window_corners(sys::MAIN_TITLE);
+        sys::style_window(sys::MAIN_TITLE, &self.th);
     }
 
     fn frame(&mut self, ui: &mut Ui) {
-        sys::window_corners_once(sys::MAIN_TITLE);
+        sys::style_window_once(sys::MAIN_TITLE, &self.th);
         let ctx = ui.ctx().clone();
         self.home.rgb.poll(&ctx);
         if self.home.rgb.s.theme_mode == "system" && self.theme_checked.elapsed() > Duration::from_secs(2) {
@@ -135,7 +138,7 @@ impl App {
         ui.allocate_rect(row, Sense::hover());
         let p = ui.painter();
         theme::fan_icon(p, pos2(row.left() + 12.0, row.center().y), 24.0, th.accent);
-        p.text(pos2(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, "fanctl", theme::semibold(17.0), th.text);
+        p.text(pos2(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, "Fanctl", theme::semibold(17.0), th.text);
 
         // temps on the right
         if let Ok(s) = live {
@@ -182,8 +185,10 @@ pub fn run() {
         }
         return;
     };
+    // Opened after "Exit": turn fan control back on, and the tray icon with it.
+    let restarted = sys::service_installed() && !sys::service_running() && sys::start_service();
     // Make sure the tray icon is there too (it exits at once if it already runs).
-    if settings::load().start_at_login {
+    if restarted || settings::load().start_at_login {
         let _ = sys::spawn_self(&["--tray", "--no-apply"]);
     }
     let config = egui_software_backend::SoftwareBackendAppConfiguration::new().viewport_builder(

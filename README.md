@@ -1,4 +1,4 @@
-# fanctl
+# Fanctl
 
 Fan curves and RGB lighting for Windows, in a small native app.
 
@@ -8,16 +8,16 @@ Fan curves and RGB lighting for Windows, in a small native app.
 - **Researched presets:** Quiet, Balanced and Performance, with heavy smoothing for the temperature spikes of Ryzen X3D CPUs, and zero-RPM GPU fans at idle.
 - **Safe:** fan control runs in a Windows service. If the service stops, crashes or the PC goes to sleep, every fan goes back to the BIOS and graphics-driver curves.
 - **Lighting:** colours and themes for the motherboard ARGB headers and the graphics card, from [Duce](https://github.com/qtDani/Duce).
-- **Tray:** the icon can show the CPU or GPU temperature. A quick panel gives one-click manual control.
+- **Taskbar:** CPU and GPU temperatures can sit next to the tray icons as small badges. A quick panel gives one-click manual control.
 
 ## Download
 
 Get `fanctl-<version>-setup.exe` from [Releases](https://github.com/qtDani/fanctl/releases).
 
 The installer:
-- installs fanctl to Program Files;
+- installs Fanctl to Program Files;
 - registers the `fanctl` service;
-- installs [PawnIO](https://pawnio.eu) if it is missing. PawnIO is the signed driver fanctl uses to reach the motherboard fan chip.
+- installs [PawnIO](https://pawnio.eu) if it is missing. PawnIO is the signed driver Fanctl uses to reach the motherboard fan chip.
 
 The installer isn't code-signed yet, so Windows SmartScreen may ask you to confirm (**More info → Run anyway**).
 
@@ -32,7 +32,7 @@ The installer isn't code-signed yet, so Windows SmartScreen may ask you to confi
 
 Any normal 3- or 4-pin fan on a motherboard header works, including through splitters, hubs or daisy chains. Kits that bring their own USB controller (Lian Li L-Connect, Corsair iCUE LINK, NZXT) aren't supported.
 
-On other motherboards (for example ASUS or MSI, which use Nuvoton chips), fanctl still controls NVIDIA graphics-card fans and shows temperatures. Pull requests that add more chips are welcome.
+On other motherboards (for example ASUS or MSI, which use Nuvoton chips), Fanctl still controls NVIDIA graphics-card fans and shows temperatures. Pull requests that add more chips are welcome.
 
 ## Build
 
@@ -61,4 +61,4 @@ The configuration lives in `C:\ProgramData\fanctl\config.toml`. Per-user setting
 - The register layouts for the ITE chips and AMD temperatures are adapted from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) (MPL-2.0).
 - [egui](https://github.com/emilk/egui) draws the UI, with a vendored `egui_software_backend` (MIT/Apache-2.0).
 
-fanctl is not affiliated with Gigabyte, ASUS, NVIDIA or OpenRGB.
+Fanctl is not affiliated with Gigabyte, ASUS, NVIDIA or OpenRGB.

@@ -5,7 +5,6 @@
 use fanctl_rgb::log::{dir, log};
 
 pub const MAX_CUSTOM_THEMES: usize = 6;
-pub const THEME_IDS: [&str; 8] = ["system", "light", "dark", "black", "midnight", "forest", "plum", "sand"];
 
 #[derive(Clone, PartialEq)]
 pub struct RgbTheme {
@@ -24,18 +23,20 @@ pub struct Settings {
     pub brightness: i32,
     pub theme_mode: String,
     pub accent: usize,
+    /// Rounded corners like Windows 11 (default), or square like Windows 10.
+    pub rounded: bool,
     /// Start the tray icon with Windows.
     pub start_at_login: bool,
     /// Re-apply the saved RGB colors at login.
     pub rgb_at_login: bool,
-    /// Rounded corners instead of the square Windows 10 look.
-    pub rounded: bool,
     /// UI size in percent (90, 100, 110, 125).
     pub ui_scale: u32,
     /// Show temperatures in °F (curves are still stored in °C).
     pub fahrenheit: bool,
-    /// What the tray icon shows: "icon", "cpu" or "gpu" (temperature as digits).
+    /// Temperatures on the taskbar: "icon" (none, just the fan icon), "cpu", "gpu" or "both".
     pub tray_shows: String,
+    /// Which taskbars get the temperature badges: "main", "others" or "all".
+    pub taskbar_on: String,
     pub custom_themes: Vec<RgbTheme>,
 }
 
@@ -49,12 +50,13 @@ impl Default for Settings {
             brightness: 100,
             theme_mode: "system".into(),
             accent: 0,
+            rounded: true,
             start_at_login: true,
             rgb_at_login: true,
-            rounded: false,
             ui_scale: 100,
             fahrenheit: false,
             tray_shows: "icon".into(),
+            taskbar_on: "main".into(),
             custom_themes: Vec::new(),
         }
     }
@@ -91,15 +93,18 @@ pub fn load() -> Settings {
             "gpu" => color(value).map(|v| s.gpu_rgb = v).is_some(),
             "selectFans" => { s.select_fans = value == "1"; true }
             "selectGpu" => { s.select_gpu = value == "1"; true }
-            "theme" => { if THEME_IDS.contains(&value) { s.theme_mode = value.into(); } true }
+            // The old color themes map to light or dark.
+            "theme" => { s.theme_mode = match value { "system" => "system", "light" | "sand" => "light", _ => "dark" }.into(); true }
             "accent" => value.parse::<usize>().map(|v| s.accent = v.min(4)).is_ok(),
             "brightness" => value.parse::<i32>().map(|v| s.brightness = v.clamp(0, 100)).is_ok(),
             "startAtLogin" => { s.start_at_login = value == "1"; true }
             "rgbAtLogin" => { s.rgb_at_login = value == "1"; true }
-            "corners" => { s.rounded = value == "rounded"; true }
+            // "corners" (v0.1) always held "square", the old default, so it's ignored.
+            "cornerStyle" => { s.rounded = value != "square"; true }
             "uiScale" => value.parse::<u32>().map(|v| s.ui_scale = v.clamp(80, 150)).is_ok(),
             "tempUnit" => { s.fahrenheit = value == "f"; true }
-            "trayShows" => { if ["icon", "cpu", "gpu"].contains(&value) { s.tray_shows = value.into(); } true }
+            "trayShows" => { if ["icon", "cpu", "gpu", "both"].contains(&value) { s.tray_shows = value.into(); } true }
+            "taskbarOn" => { if ["main", "others", "all"].contains(&value) { s.taskbar_on = value.into(); } true }
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();
                 match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {
@@ -119,17 +124,21 @@ pub fn load() -> Settings {
     s
 }
 
+const CRLF: &str = "\r\n";
+
 static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn save(s: &Settings) {
     let c = |v: i32| if v < 0 { "none".to_string() } else { format!("{v:06X}") };
     let b = |v: bool| if v { "1" } else { "0" };
     let mut text = format!(
-        "fans={}\r\ngpu={}\r\nselectFans={}\r\nselectGpu={}\r\ntheme={}\r\naccent={}\r\nbrightness={}\r\nstartAtLogin={}\r\nrgbAtLogin={}\r\ncorners={}\r\nuiScale={}\r\ntempUnit={}\r\ntrayShows={}\r\n",
+        "fans={}\r\ngpu={}\r\nselectFans={}\r\nselectGpu={}\r\ntheme={}\r\naccent={}\r\nbrightness={}\r\nstartAtLogin={}\r\nrgbAtLogin={}\r\ncornerStyle={}\r\nuiScale={}\r\ntempUnit={}\r\ntrayShows={}\r\n",
         c(s.fans_rgb), c(s.gpu_rgb), b(s.select_fans), b(s.select_gpu), s.theme_mode, s.accent, s.brightness,
         b(s.start_at_login), b(s.rgb_at_login), if s.rounded { "rounded" } else { "square" }, s.ui_scale,
         if s.fahrenheit { "f" } else { "c" }, s.tray_shows
     );
+    text += &format!("taskbarOn={}", s.taskbar_on);
+    text += CRLF;
     for t in &s.custom_themes {
         text += &format!("rgbTheme={}|{:06X}|{:06X}\r\n", t.name, t.fans, t.gpu);
     }

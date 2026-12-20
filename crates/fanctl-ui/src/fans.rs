@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Rect, RichText, Sense, Ui};
 use fanctl_core::config::{Config, FanConfig, FanMode};
-use fanctl_core::curve::Response;
 use fanctl_core::ipc::Snapshot;
 
 use crate::profiles::{self, auto_sources, english_name, fan_label, follows_text, kind_of, make_fan, Kind, Profile, PROFILES};
@@ -71,17 +70,115 @@ pub enum MsgKind {
     Bad,
 }
 
+/// The "Add fan" form: which outputs, a name, a starting preset.
+#[derive(Default)]
+pub struct NewFan {
+    pub name: String,
+    pub outputs: Vec<String>,
+    pub profile: usize,
+}
+
 pub struct FansTab {
     pub cfg: Option<Config>,
     saved: Option<Config>,
     pub sel: usize,
     last_try: Option<Instant>,
     msg: (String, MsgKind),
+    pub new_fan: NewFan,
 }
 
 impl FansTab {
     pub fn new() -> Self {
-        Self { cfg: None, saved: None, sel: 0, last_try: None, msg: (String::new(), MsgKind::Muted) }
+        Self { cfg: None, saved: None, sel: 0, last_try: None, msg: (String::new(), MsgKind::Muted), new_fan: NewFan { profile: 1, ..Default::default() } }
+    }
+
+    /// Outputs that no fan uses yet.
+    pub fn free_outputs(&self, snap: &Snapshot) -> Vec<String> {
+        let Some(cfg) = &self.cfg else { return Vec::new() };
+        let used: Vec<String> = cfg.fans.iter().flat_map(group_ids).collect();
+        snap.fans.iter().map(|f| f.id.clone()).filter(|id| !used.contains(id)).collect()
+    }
+
+    /// The "Add fan" form in a card. Returns the new fan's index once it's added.
+    pub fn new_fan_panel(&mut self, ui: &mut Ui, th: &Th, snap: &Snapshot) -> Option<usize> {
+        let free = self.free_outputs(snap);
+        let gpu = gpu_present(snap);
+        let full = ui.available_rect_before_wrap();
+        let mut added = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(full), |ui| {
+            theme::card(th).show(ui, |ui| {
+                ui.set_min_size(full.size() - vec2(26.0, 26.0));
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new("Add a fan").font(theme::semibold(18.0)));
+                let nf = &mut self.new_fan;
+                nf.outputs.retain(|id| free.contains(id));
+                if free.is_empty() {
+                    theme::muted(ui, th, "Every fan output is already in use.");
+                    return;
+                }
+
+                ui.add_space(4.0);
+                ui.label(RichText::new("Name").font(theme::semibold(14.0)));
+                ui.add_sized([320.0, 30.0], egui::TextEdit::singleline(&mut nf.name).hint_text("e.g. Bottom fans").char_limit(40));
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Plugged into").font(theme::semibold(14.0)));
+                theme::muted(ui, th, "Tick every output this fan, or group of fans, is connected to. Not sure? The guided setup in Settings spins each output so you can tell.");
+                for id in &free {
+                    let rpm = snap.fans.iter().find(|f| &f.id == id).and_then(|f| f.rpm);
+                    let rpm = match rpm {
+                        Some(r) if r > 50.0 => format!("{r:.0} rpm"),
+                        Some(_) => "not spinning".into(),
+                        None => "no speed reading".into(),
+                    };
+                    let mut on = nf.outputs.contains(id);
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut on, fan_label(id)).changed() {
+                            if on {
+                                nf.outputs.push(id.clone());
+                            } else {
+                                nf.outputs.retain(|x| x != id);
+                            }
+                        }
+                        ui.label(RichText::new(rpm).color(th.muted).small());
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(RichText::new("Start from").font(theme::semibold(14.0)));
+                let names: Vec<&str> = PROFILES.iter().map(|(_, n, _)| *n).collect();
+                theme::segmented(ui, th, 360.0, &names, &mut nf.profile);
+
+                ui.add_space(10.0);
+                let ready = !nf.outputs.is_empty() && !nf.name.trim().is_empty();
+                ui.horizontal(|ui| {
+                    if theme::primary(ui, th, "Add fan", ready).clicked() {
+                        // Keep the outputs in the order the hardware lists them.
+                        let ids: Vec<String> = free.iter().filter(|id| nf.outputs.contains(id)).cloned().collect();
+                        let name = nf.name.trim().to_owned();
+                        let kind = kind_of(&ids, &name);
+                        let mut f = make_fan(&ids, &name, kind, PROFILES[nf.profile.min(PROFILES.len() - 1)].0, gpu);
+                        if let Some(cfg) = self.cfg.as_mut() {
+                            if let Some(t) = shared_tuning(cfg, kind == Kind::Gpu) {
+                                if kind != Kind::Pump {
+                                    t.apply(&mut f);
+                                }
+                            }
+                            cfg.fans.push(f);
+                            added = Some(cfg.fans.len() - 1);
+                        }
+                        *nf = NewFan { profile: nf.profile, ..Default::default() };
+                    }
+                    if !ready {
+                        ui.label(RichText::new("Give it a name and tick at least one output.").color(th.muted).small());
+                    }
+                });
+                ui.add_space(4.0);
+                theme::muted(ui, th, "It's added as an unsaved change: press Save on the next page to start controlling it.");
+            });
+        });
+        ui.allocate_rect(full, Sense::hover());
+        added
     }
 
     pub fn dirty(&self) -> bool {
@@ -160,9 +257,8 @@ impl FansTab {
             return;
         }
         self.sel = self.sel.min(cfg.fans.len() - 1);
-        let used: Vec<String> = cfg.fans.iter().flat_map(group_ids).collect();
-        let free: Vec<String> = snap.fans.iter().map(|f| f.id.clone()).filter(|id| !used.contains(id)).collect();
         let gpu = gpu_present(snap);
+        let shared = [shared_tuning(cfg, false), shared_tuning(cfg, true)];
         let fan = &mut cfg.fans[self.sel];
         let mut delete = false;
 
@@ -175,38 +271,10 @@ impl FansTab {
             }
         });
 
-        // members
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Outputs").color(th.muted).small());
-            let ids = group_ids(fan);
-            let mut drop_id = None;
-            for id in &ids {
-                let label = if ids.len() > 1 { format!("{}  ×", fan_label(id)) } else { fan_label(id) };
-                let r = theme::chip(ui, th, &label, true);
-                if ids.len() > 1 && r.on_hover_text("Remove from the group").clicked() {
-                    drop_id = Some(id.clone());
-                }
-            }
-            if let Some(d) = drop_id {
-                let rest: Vec<String> = ids.into_iter().filter(|x| *x != d).collect();
-                fan.id = rest[0].clone();
-                fan.linked = rest[1..].to_vec();
-            }
-            if !free.is_empty() {
-                egui::ComboBox::from_id_salt("join").width(130.0).selected_text("+ add output…").show_ui(ui, |ui| {
-                    for id in &free {
-                        if ui.selectable_label(false, fan_label(id)).clicked() {
-                            fan.linked.push(id.clone());
-                        }
-                    }
-                });
-            }
-        });
-        ui.add_space(2.0);
-
         // mode
         let ids = group_ids(fan);
         let kind = kind_of(&ids, &fan.name);
+        // No BIOS choice here: removing the fan (or stopping fanctl) hands it back to the BIOS.
         let mut mode_i = match fan.mode {
             FanMode::Curve { .. } => 0,
             FanMode::Fixed { .. } => 1,
@@ -214,18 +282,20 @@ impl FansTab {
         };
         ui.horizontal(|ui| {
             ui.label(RichText::new("Mode").color(th.muted).small());
-            if theme::segmented(ui, th, 330.0, &["Curve", "Fixed", "BIOS / auto"], &mut mode_i) {
+            if theme::segmented(ui, th, 220.0, &["Curve", "Fixed"], &mut mode_i) {
                 fan.mode = match mode_i {
                     0 => {
                         let k = if kind == Kind::Pump { Kind::Case } else { kind };
-                        let tpl = profiles::make_fan(&ids, &fan.name, k, Profile::Balanced, gpu);
+                        let mut tpl = profiles::make_fan(&ids, &fan.name, k, Profile::Balanced, gpu);
+                        if let Some(t) = shared[usize::from(k == Kind::Gpu)] {
+                            t.apply(&mut tpl);
+                        }
                         fan.min_duty = tpl.min_duty;
                         fan.start_duty = tpl.start_duty;
                         fan.allow_stop = tpl.allow_stop;
                         tpl.mode
                     }
-                    1 => FanMode::Fixed { duty: 60.0 },
-                    _ => FanMode::Bios,
+                    _ => FanMode::Fixed { duty: 60.0 },
                 };
             }
         });
@@ -233,7 +303,7 @@ impl FansTab {
 
         let gs = group_state(fan, snap);
         match &mut fan.mode {
-            FanMode::Curve { sources, curve: c, response } => {
+            FanMode::Curve { sources, curve: c, .. } => {
                 // Sensors are automatic; the name decides the kind, so keep them in step while editing.
                 let auto = auto_sources(kind, gpu);
                 if *sources != auto {
@@ -246,8 +316,10 @@ impl FansTab {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let pk = if kind == Kind::Pump { Kind::Cpu } else { kind };
                         for (p, name, _) in PROFILES.iter().rev() {
-                            if theme::chip(ui, th, name, false).on_hover_text("Replace this curve with the preset").clicked() {
-                                *c = profiles::curve(pk, *p);
+                            let preset = profiles::curve(pk, *p);
+                            let on = *c == preset;
+                            if theme::chip(ui, th, name, on).on_hover_text("Replace this curve with the preset").clicked() {
+                                *c = preset;
                             }
                         }
                         ui.label(RichText::new("Presets").color(th.muted).small());
@@ -256,13 +328,9 @@ impl FansTab {
 
                 // curve
                 let live = t.map(|t| (t, gs.duty.unwrap_or_else(|| curve::eval(&c.points, t))));
-                let h = (ui.available_height() - 120.0).max(180.0);
+                let h = (ui.available_height() - 34.0).max(180.0);
                 curve::editor(ui, th, egui::Id::new(("curve", self.sel)), &mut c.points, live, h);
-                theme::muted(ui, th, "Drag points · double-click to add one · right-click to remove it");
-
-                // tuning
-                ui.add_space(2.0);
-                tuning(ui, th, response, &mut fan.min_duty, &mut fan.allow_stop);
+                theme::muted(ui, th, "Drag points · double-click to add one · right-click to remove it · smoothing and minimum speed are in Settings → Fan control");
             }
             FanMode::Fixed { duty } => {
                 ui.horizontal(|ui| {
@@ -276,9 +344,9 @@ impl FansTab {
             }
             FanMode::Bios => {
                 let text = if ids.iter().any(|i| i.starts_with("gpu")) {
-                    "The graphics card uses its own automatic curve (fans stop when it's cool)."
+                    "Right now the graphics card uses its own automatic curve. Pick Curve or Fixed to control it from here."
                 } else {
-                    "This fan follows the curve set in the BIOS (Smart Fan)."
+                    "Right now this fan follows the BIOS curve (Smart Fan). Pick Curve or Fixed to control it from here."
                 };
                 note(ui, th, text, false);
             }
@@ -326,37 +394,6 @@ impl FansTab {
     }
 }
 
-fn tuning(ui: &mut Ui, th: &Th, r: &mut Response, min_duty: &mut f32, allow_stop: &mut bool) {
-    let w = (ui.available_width() - 3.0 * 16.0) / 4.0;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 16.0;
-        let slider = |ui: &mut Ui, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, step: f64, unit: &str, tip: &str| {
-            ui.vertical(|ui| {
-                ui.set_width(w);
-                ui.label(RichText::new(format!("{label}  {}{unit}", fmt_num(*v))).small().color(th.muted)).on_hover_text(tip);
-                ui.spacing_mut().slider_width = w;
-                ui.add(egui::Slider::new(v, range).step_by(step).show_value(false)).on_hover_text(tip);
-            });
-        };
-        slider(ui, "Smoothing", &mut r.smoothing_s, 0.0..=30.0, 0.5, " s", "Averages the temperature over a few seconds, so short CPU spikes don't rev the fans.");
-        slider(ui, "Hysteresis", &mut r.hysteresis_c, 0.0..=8.0, 0.5, "°", "Only slows down once the temperature has dropped by at least this much.");
-        slider(ui, "Minimum speed", min_duty, 0.0..=60.0, 1.0, "%", "The fan never goes below this.");
-        ui.vertical(|ui| {
-            ui.set_width(w);
-            ui.label(RichText::new("Allow stopping").small().color(th.muted)).on_hover_text("Let a 0% point really stop the fan.");
-            let (rect, resp) = ui.allocate_exact_size(vec2(44.0, 26.0), Sense::click());
-            if resp.clicked() {
-                *allow_stop = !*allow_stop;
-            }
-            theme::toggle_switch(ui, th, resp.id, rect.center(), *allow_stop);
-        });
-    });
-}
-
-fn fmt_num(v: f32) -> String {
-    if (v - v.round()).abs() < 0.01 { format!("{v:.0}") } else { format!("{v:.1}") }
-}
-
 pub fn note(ui: &mut Ui, th: &Th, text: &str, warn: bool) {
     let fill = if warn { theme::rgb(0xEA580C).gamma_multiply(0.18) } else { th.accent.gamma_multiply(0.15) };
     egui::Frame::new().fill(fill).corner_radius(theme::rad()).inner_margin(10).show(ui, |ui| {
@@ -366,11 +403,74 @@ pub fn note(ui: &mut Ui, th: &Th, text: &str, warn: bool) {
 }
 
 /// Every fan on the preset curve for its kind (the pump stays at 100%).
+/// The fans' own tuning (smoothing, hysteresis, minimum speed, stopping) is kept: that lives
+/// in Settings → Fan control, so a preset only changes the curves.
 pub fn with_preset(cfg: &Config, profile: Profile, gpu_present: bool) -> Config {
+    let shared = [shared_tuning(cfg, false), shared_tuning(cfg, true)];
     let mut c = cfg.clone();
     for f in &mut c.fans {
         let ids = group_ids(f);
         *f = make_fan(&ids, &f.name, kind_of(&ids, &f.name), profile, gpu_present);
     }
+    for (gpu, t) in shared.iter().enumerate() {
+        if let Some(t) = t {
+            set_tuning(&mut c, gpu == 1, *t);
+        }
+    }
     normalize(c, gpu_present)
+}
+
+// ---------------------------------------------------------------- shared tuning
+/// How the fans react, set once for all of them in Settings → Fan control. The motherboard
+/// fans share one set; the graphics card has its own (it heats up much faster), of which
+/// only "stop when cool" is shown.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Tuning {
+    pub smoothing_s: f32,
+    pub hysteresis_c: f32,
+    pub min_duty: f32,
+    pub allow_stop: bool,
+}
+
+impl Tuning {
+    pub fn apply(&self, f: &mut FanConfig) {
+        let gpu = is_gpu(f);
+        if let FanMode::Curve { response, .. } = &mut f.mode {
+            if !gpu {
+                response.smoothing_s = self.smoothing_s;
+                response.hysteresis_c = self.hysteresis_c;
+            }
+        }
+        f.allow_stop = self.allow_stop;
+        f.min_duty = self.min_duty;
+        if gpu {
+            f.start_duty = if self.allow_stop { 0.0 } else { 40.0 };
+        }
+    }
+}
+
+fn is_gpu(f: &FanConfig) -> bool {
+    kind_of(&group_ids(f), &f.name) == Kind::Gpu
+}
+
+/// The tuning of the first curve fan of that class (motherboard or graphics card).
+pub fn shared_tuning(cfg: &Config, gpu: bool) -> Option<Tuning> {
+    cfg.fans.iter().filter(|f| is_gpu(f) == gpu && kind_of(&group_ids(f), &f.name) != Kind::Pump).find_map(|f| match &f.mode {
+        FanMode::Curve { response, .. } => Some(Tuning {
+            smoothing_s: response.smoothing_s,
+            hysteresis_c: response.hysteresis_c,
+            min_duty: f.min_duty,
+            allow_stop: f.allow_stop,
+        }),
+        _ => None,
+    })
+}
+
+/// Puts `t` on every curve fan of that class (pumps keep their own settings).
+pub fn set_tuning(cfg: &mut Config, gpu: bool, t: Tuning) {
+    for f in &mut cfg.fans {
+        if is_gpu(f) == gpu && kind_of(&group_ids(f), &f.name) != Kind::Pump && matches!(f.mode, FanMode::Curve { .. }) {
+            t.apply(f);
+        }
+    }
 }
