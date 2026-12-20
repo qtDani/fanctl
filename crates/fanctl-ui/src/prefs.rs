@@ -93,23 +93,42 @@ impl App {
         theme::muted(ui, &th, "Fan curves always run, even without the tray icon: the service applies them.");
 
         gap(ui);
-        title(ui, &th, "Temperatures on the taskbar", "Shown as small badges next to the tray icons, like the ones at the top of this window.");
+        title(ui, &th, "Temperatures", "CPU and GPU temperatures as small badges, like the ones at the top of this window.");
         let opts = ["icon", "cpu", "gpu", "both"];
         let mut i = opts.iter().position(|o| *o == s.tray_shows).unwrap_or(0);
         if theme::segmented(ui, &th, 400.0, &["Off", "CPU", "GPU", "CPU + GPU"], &mut i) {
             s.tray_shows = opts[i].into();
             settings::save(s);
         }
-        if s.tray_shows != "icon" && !mons.is_empty() {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Show them on").font(theme::semibold(13.5)));
-            if let Some(on) = monitor_picker(ui, &th, &mons, &s.taskbar_on) {
-                s.taskbar_on = on;
+        if s.tray_shows != "icon" {
+            let ways = ["taskbar", "overlay", "both"];
+            let mut i = ways.iter().position(|o| *o == s.temps_as).unwrap_or(0);
+            if theme::segmented(ui, &th, 400.0, &["On the taskbar", "Overlay", "Both"], &mut i) {
+                s.temps_as = ways[i].into();
                 settings::save(s);
             }
-            theme::muted(ui, &th, "Click a monitor to show or hide them on its taskbar. On other monitors they sit next to the clock, so they stay visible while a game is fullscreen on the main one.");
+            if s.temps_as != "overlay" && !mons.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Taskbar").font(theme::semibold(13.5)));
+                if let Some(on) = monitor_picker(ui, &th, &mons, &s.taskbar_on) {
+                    s.taskbar_on = on;
+                    settings::save(s);
+                }
+                theme::muted(ui, &th, "Click a monitor to show or hide them on its taskbar. On other monitors they sit next to the clock, so they stay visible while a game is fullscreen on the main one.");
+            }
+            if s.temps_as != "taskbar" {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
+                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel.");
+                if theme::toggle_row(ui, &th, "Lock in place", "Clicks go through it to the window underneath. Unlock it to move it again.", &mut s.overlay_locked) {
+                    settings::save(s);
+                }
+                if ui.button("Reset position").on_hover_text("Back to the top-left corner of the main screen").clicked() {
+                    let _ = std::fs::remove_file(crate::overlay::position_file());
+                }
+            }
         }
-        theme::muted(ui, &th, "Needs the tray icon (Start with Windows). The taskbar picks up the change within a second.");
+        theme::muted(ui, &th, "Needs the tray icon (Start with Windows). Changes show within a second.");
 
         gap(ui);
         title(ui, &th, "Temperature unit", "Only changes how temperatures are shown.");

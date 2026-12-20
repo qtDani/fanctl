@@ -18,6 +18,7 @@ mod home;
 mod flyout;
 mod ipc;
 mod monitors;
+mod overlay;
 mod prefs;
 mod profiles;
 mod rgb;

@@ -149,7 +149,8 @@ unsafe fn place(d: &mut Dock, texts: &[String], dark: bool, rounded: bool, main:
         let (w, h) = match &d.drawn {
             Some((l, w, h)) if *l == look => (*w, *h),
             _ => {
-                let Some((w, h, pixels)) = render(texts, dark, rounded, scale) else { return false };
+                let style = if dark { Style::Dark } else { Style::Light };
+                let Some((w, h, pixels)) = render(texts, style, rounded, scale) else { return false };
                 // Size first so the new pixels fit, then hand them over.
                 SetWindowPos(d.hwnd, HWND_TOP, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
                 if !present(d.hwnd, w, h, &pixels) {
@@ -255,7 +256,7 @@ unsafe fn create(taskbar: HWND) -> HWND {
 }
 
 /// Hands the premultiplied BGRA pixels to the window.
-unsafe fn present(hwnd: HWND, w: i32, h: i32, pixels: &[u8]) -> bool {
+pub(crate) unsafe fn present(hwnd: HWND, w: i32, h: i32, pixels: &[u8]) -> bool {
     unsafe {
         let screen = GetDC(std::ptr::null_mut());
         let dc = CreateCompatibleDC(screen);
@@ -295,17 +296,26 @@ unsafe fn dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8) {
     }
 }
 
-/// Draws the badges: Windows 11 control colors (a faint fill and border that let the
-/// taskbar show through), 4 px or square corners, Segoe UI 13 px, like the main window's header.
+/// How the badges are filled.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Style {
+    /// On a light or dark taskbar: Windows 11 control colors, a faint fill and border.
+    Light,
+    Dark,
+    /// Floating over anything (games included): dark and nearly opaque, so it stays readable.
+    Overlay,
+}
+
+/// Draws the badges: 4 px or square corners, Segoe UI 13 px, like the main window's header.
 /// Returns width, height and premultiplied BGRA pixels.
-fn render(texts: &[String], dark: bool, rounded: bool, scale: f32) -> Option<(i32, i32, Vec<u8>)> {
+pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32) -> Option<(i32, i32, Vec<u8>)> {
     let px = |v: f32| (v * scale).round() as i32;
     let (pad, h, gap, radius) = (px(10.0), px(26.0), px(6.0), if rounded { 4.0 * scale } else { 0.0 });
     // (r, g, b, alpha) straight colors.
-    let (fill, border, ink) = if dark {
-        ((255.0, 255.0, 255.0, 0.07), (255.0, 255.0, 255.0, 0.14), (255.0, 255.0, 255.0, 1.0))
-    } else {
-        ((255.0, 255.0, 255.0, 0.70), (0.0, 0.0, 0.0, 0.13), (27.0, 27.0, 27.0, 1.0))
+    let (fill, border, ink) = match style {
+        Style::Dark => ((255.0, 255.0, 255.0, 0.07), (255.0, 255.0, 255.0, 0.14), (255.0, 255.0, 255.0, 1.0)),
+        Style::Light => ((255.0, 255.0, 255.0, 0.70), (0.0, 0.0, 0.0, 0.13), (27.0, 27.0, 27.0, 1.0)),
+        Style::Overlay => ((32.0, 32.0, 32.0, 0.85), (255.0, 255.0, 255.0, 0.16), (255.0, 255.0, 255.0, 1.0)),
     };
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());

@@ -38,6 +38,10 @@ pub struct Settings {
     /// Which taskbars get the temperature badges: "main", "others", "all" or
     /// "pick:<monitor>|<monitor>…" (see monitors.rs).
     pub taskbar_on: String,
+    /// Where the temperatures go: "taskbar", "overlay" or "both".
+    pub temps_as: String,
+    /// The overlay lets clicks through (it can't be dragged then).
+    pub overlay_locked: bool,
     pub custom_themes: Vec<RgbTheme>,
 }
 
@@ -58,6 +62,8 @@ impl Default for Settings {
             fahrenheit: false,
             tray_shows: "icon".into(),
             taskbar_on: "main".into(),
+            temps_as: "taskbar".into(),
+            overlay_locked: false,
             custom_themes: Vec::new(),
         }
     }
@@ -106,6 +112,8 @@ pub fn load() -> Settings {
             "tempUnit" => { s.fahrenheit = value == "f"; true }
             "trayShows" => { if ["icon", "cpu", "gpu", "both"].contains(&value) { s.tray_shows = value.into(); } true }
             "taskbarOn" => { if ["main", "others", "all"].contains(&value) || value.starts_with("pick:") { s.taskbar_on = value.into(); } true }
+            "tempsAs" => { if ["taskbar", "overlay", "both"].contains(&value) { s.temps_as = value.into(); } true }
+            "overlayLocked" => { s.overlay_locked = value == "1"; true }
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();
                 match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {
@@ -138,8 +146,10 @@ pub fn save(s: &Settings) {
         b(s.start_at_login), b(s.rgb_at_login), if s.rounded { "rounded" } else { "square" }, s.ui_scale,
         if s.fahrenheit { "f" } else { "c" }, s.tray_shows
     );
-    text += &format!("taskbarOn={}", s.taskbar_on);
-    text += CRLF;
+    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayLocked", b(s.overlay_locked))] {
+        text += &format!("{k}={v}");
+        text += CRLF;
+    }
     for t in &s.custom_themes {
         text += &format!("rgbTheme={}|{:06X}|{:06X}\r\n", t.name, t.fans, t.gpu);
     }

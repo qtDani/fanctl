@@ -2,7 +2,8 @@
 //! The tray icon: the only part that stays running (a few MB, no renderer).
 //! Left click toggles the quick panel; right click shows a small menu. The icon follows
 //! the taskbar's light/dark theme; the tooltip always shows both temperatures. CPU and/or
-//! GPU temperatures can also sit on the taskbar as badges (taskbar.rs); if the taskbar
+//! GPU temperatures can also sit on the taskbar as badges (taskbar.rs) and/or float on top
+//! of everything (overlay.rs); if the taskbar
 //! can't take them, the icon shows the temperature as digits instead.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,6 +17,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::flyout::{closed_marker, tick_ms};
+use crate::overlay::Overlay;
+use crate::settings::Settings;
 use crate::taskbar::Badges;
 use crate::{ipc, settings, sys, theme};
 
@@ -167,6 +170,21 @@ fn badge_texts(shows: &str, s: &Option<Snapshot>) -> Vec<String> {
     want.iter().filter_map(|(label, id)| sensor(s, id).map(|c| format!("{label}  {}", theme::temp(c)))).collect()
 }
 
+/// Puts the temperatures where the settings say: taskbar badges, the overlay, or both.
+/// Returns the digits for the tray icon when the taskbar was wanted but couldn't take them.
+fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, snap: &Option<Snapshot>, dark: bool) -> Option<String> {
+    let texts = badge_texts(&prefs.tray_shows, snap);
+    let (bar, float) = match prefs.temps_as.as_str() {
+        "overlay" => (false, true),
+        "both" => (true, true),
+        _ => (true, false),
+    };
+    let none: &[String] = &[];
+    let on_taskbar = badges.update(if bar { &texts } else { none }, dark, prefs.rounded, &prefs.taskbar_on);
+    overlay.update(if float { &texts } else { none }, prefs.rounded, prefs.overlay_locked);
+    if on_taskbar { None } else { icon_text(&prefs.tray_shows, snap) }
+}
+
 /// Digits for the icon when the badges can't be shown: None = the fan icon.
 fn icon_text(shows: &str, s: &Option<Snapshot>) -> Option<String> {
     let id = match shows {
@@ -242,7 +260,8 @@ pub fn run(apply_rgb: bool) {
     let snap = current();
     let mut dark = theme::taskbar_is_dark();
     let mut badges = Badges::new();
-    let mut shown = if badges.update(&badge_texts(&prefs.tray_shows, &snap), dark, prefs.rounded, &prefs.taskbar_on) { None } else { icon_text(&prefs.tray_shows, &snap) };
+    let mut overlay = Overlay::new();
+    let mut shown = show_temps(&mut badges, &mut overlay, &prefs, &snap, dark);
     let mut tip = tooltip(&snap);
     let first = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
     let Ok(tray) = TrayIconBuilder::new()
@@ -265,8 +284,7 @@ pub fn run(apply_rgb: bool) {
             prefs.apply_prefs();
             let snap = current();
             let now_dark = theme::taskbar_is_dark();
-            let on_taskbar = badges.update(&badge_texts(&prefs.tray_shows, &snap), now_dark, prefs.rounded, &prefs.taskbar_on);
-            let text = if on_taskbar { None } else { icon_text(&prefs.tray_shows, &snap) };
+            let text = show_temps(&mut badges, &mut overlay, &prefs, &snap, now_dark);
             if now_dark != dark || text != shown {
                 dark = now_dark;
                 shown = text;
@@ -286,6 +304,7 @@ pub fn run(apply_rgb: bool) {
         }
     }
     drop(badges);
+    drop(overlay);
     if EXIT.load(Ordering::Relaxed) {
         exit_everything();
     }
