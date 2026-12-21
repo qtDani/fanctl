@@ -40,7 +40,8 @@ pub struct Settings {
     pub taskbar_on: String,
     /// Where the temperatures go: "taskbar", "overlay" or "both".
     pub temps_as: String,
-    /// The overlay's background opacity in percent (30-100) and size in percent (100, 125, 150).
+    /// The overlay's background opacity in percent (30-100, solid by default) and size in
+    /// percent (100, 125, 150).
     /// Where it is, and whether it's pinned, is in overlay.txt (see overlay.rs).
     pub overlay_opacity: u32,
     pub overlay_size: u32,
@@ -65,7 +66,7 @@ impl Default for Settings {
             tray_shows: "icon".into(),
             taskbar_on: "main".into(),
             temps_as: "taskbar".into(),
-            overlay_opacity: 90,
+            overlay_opacity: 100,
             overlay_size: 100,
             custom_themes: Vec::new(),
         }

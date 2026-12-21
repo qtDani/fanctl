@@ -2,8 +2,7 @@
 //! The temperature overlay: the same badges as on the taskbar, in a small window that stays on
 //! top of everything, games included when they run borderless or windowed (exclusive fullscreen
 //! hides it). Drag it anywhere on any screen; click it for the quick panel; right-click it to
-//! pin it. Pinned, it can't be moved and ignores the mouse, so clicks reach whatever is
-//! underneath; it is unpinned from the tray menu or Settings.
+//! pin it (it can't be dragged then) or unpin it. The tray menu and Settings can too.
 //!
 //! Where it is lives in %APPDATA%\fanctl\overlay.txt, so it comes back there after a restart:
 //! a line "x,y" once it has been dragged (none = the top-left of the main screen) and a line
@@ -80,6 +79,8 @@ thread_local! {
     /// While the left button is down: cursor and window position at the press, and whether
     /// it has been dragged (a press without a drag is a click).
     static DRAG: Cell<Option<(POINT, POINT, bool)>> = const { Cell::new(None) };
+    /// Pinned as of the last update (or the right-click menu).
+    static PINNED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, PartialEq)]
@@ -94,12 +95,11 @@ struct Look {
 pub struct Overlay {
     hwnd: HWND,
     drawn: Option<(Look, i32, i32)>,
-    pinned: bool,
 }
 
 impl Overlay {
     pub fn new() -> Self {
-        Self { hwnd: std::ptr::null_mut(), drawn: None, pinned: false }
+        Self { hwnd: std::ptr::null_mut(), drawn: None }
     }
 
     /// Shows `texts` (none = hidden) with the background `opacity` and `size` (both percent).
@@ -109,18 +109,14 @@ impl Overlay {
             return;
         }
         let place = read_place();
+        PINNED.set(place.pinned);
         unsafe {
             if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
-                self.hwnd = create(place.pinned);
-                self.pinned = place.pinned;
+                self.hwnd = create();
                 self.drawn = None;
                 if self.hwnd.is_null() {
                     return;
                 }
-            }
-            if place.pinned != self.pinned {
-                click_through(self.hwnd, place.pinned);
-                self.pinned = place.pinned;
             }
             if DRAG.get().is_some() {
                 return;
@@ -162,15 +158,6 @@ impl Drop for Overlay {
     }
 }
 
-/// Pinned, the mouse goes through the window to whatever is underneath.
-unsafe fn click_through(h: HWND, on: bool) {
-    unsafe {
-        let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
-        let ex = if on { ex | WS_EX_TRANSPARENT as isize } else { ex & !(WS_EX_TRANSPARENT as isize) };
-        SetWindowLongPtrW(h, GWL_EXSTYLE, ex);
-    }
-}
-
 fn on_screen(x: i32, y: i32, w: i32, h: i32) -> bool {
     let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
     !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_null()
@@ -205,14 +192,16 @@ const PIN: usize = 1;
 const RESET: usize = 2;
 const SETTINGS: usize = 3;
 
-/// The right-click menu: pin it where it is, put it back in the corner, or open Settings.
+/// The right-click menu: pin it where it is (or unpin it), put it back in the corner, or open
+/// Settings.
 unsafe fn context_menu(h: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        for (id, text) in [(PIN, "Pin here"), (RESET, "Reset position"), (0, ""), (SETTINGS, "Overlay settings")] {
+        let pinned = PINNED.get();
+        for (id, text) in [(PIN, if pinned { "Unpin" } else { "Pin here" }), (RESET, "Reset position"), (0, ""), (SETTINGS, "Overlay settings")] {
             if id == 0 {
                 AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
             } else {
@@ -231,9 +220,13 @@ unsafe fn context_menu(h: HWND) {
             SetForegroundWindow(before);
         }
         match picked {
+            PIN if pinned => {
+                set_pinned(false);
+                PINNED.set(false);
+            }
             PIN => {
                 write_place(&Place { at: Some(window_pos(h)), pinned: true });
-                click_through(h, true);
+                PINNED.set(true);
             }
             RESET => reset_position(),
             SETTINGS => {
@@ -258,7 +251,8 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if let Some((start, win, moved)) = DRAG.get() {
                     let now = cursor();
                     let (dx, dy) = (now.x - start.x, now.y - start.y);
-                    if moved || dx.abs() + dy.abs() > 3 {
+                    // Pinned: a press is only ever a click.
+                    if !PINNED.get() && (moved || dx.abs() + dy.abs() > 3) {
                         SetWindowPos(h, std::ptr::null_mut(), win.x + dx, win.y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                         DRAG.set(Some((start, win, true)));
                     }
@@ -287,7 +281,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 0
             }
             WM_SETCURSOR => {
-                SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_SIZEALL));
+                SetCursor(LoadCursorW(std::ptr::null_mut(), if PINNED.get() { IDC_ARROW } else { IDC_SIZEALL }));
                 1
             }
             _ => DefWindowProcW(h, msg, w, l),
@@ -295,7 +289,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
-unsafe fn create(pinned: bool) -> HWND {
+unsafe fn create() -> HWND {
     unsafe {
         use std::sync::Once;
         static REGISTER: Once = Once::new();
@@ -316,12 +310,8 @@ unsafe fn create(pinned: bool) -> HWND {
             };
             RegisterClassW(&wc);
         });
-        let mut ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        if pinned {
-            ex |= WS_EX_TRANSPARENT;
-        }
         CreateWindowExW(
-            ex,
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.as_ptr(),
             wide("Fanctl overlay").as_ptr(),
             WS_POPUP,

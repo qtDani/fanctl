@@ -119,13 +119,13 @@ impl App {
             if s.temps_as != "taskbar" {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
-                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin it. It comes back where you left it after a restart.");
+                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart.");
                 let mut pinned = crate::overlay::pinned();
-                if theme::toggle_row(ui, &th, "Pin in place", "It can't be moved by accident, and clicks go through it. Unpin it here or from the tray icon's menu.", &mut pinned) {
+                if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
                     crate::overlay::set_pinned(pinned);
                 }
                 let mut opacity = s.overlay_opacity as f32;
-                let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% hides what's behind it.");
+                let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% (the default) is solid.");
                 s.overlay_opacity = opacity.round() as u32;
                 if done {
                     settings::save(s);
