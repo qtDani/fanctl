@@ -296,15 +296,12 @@ unsafe fn dib(dc: HDC, w: i32, h: i32) -> (HBITMAP, *mut u8) {
     }
 }
 
-/// How the badges are filled.
+/// How the taskbar badges are filled: Windows 11 control colors for a light or dark
+/// taskbar, a faint fill and border. (The overlay draws its own dark cards.)
 #[derive(Clone, Copy, PartialEq)]
 pub enum Style {
-    /// On a light or dark taskbar: Windows 11 control colors, a faint fill and border.
     Light,
     Dark,
-    /// Floating over anything (games included): dark, with the background opacity (percent)
-    /// chosen in Settings, solid by default so nothing behind shows through.
-    Overlay(u32),
 }
 
 /// Badges or cards side by side, or stacked.
@@ -314,19 +311,33 @@ pub enum Layout {
     Column,
 }
 
-/// One reading for the overlay, e.g. "CPU" + "53°", with its recent values for graph mode.
+/// The overlay's color for temperatures; load and memory use the accent color.
+pub const TEMP_COLOR: u32 = 0xF59E0B;
+
+/// One value on an overlay card, e.g. "Temp" 53° in orange.
 #[derive(Clone, PartialEq)]
-pub struct Card {
-    pub label: String,
+pub struct Metric {
+    /// "Temp", "Load" or "Used".
+    pub label: &'static str,
+    /// "53°", "23%", "12.3 GB".
     pub value: String,
     /// The recent values (°C, %, GB), oldest first; the newest sits at the right edge.
+    /// Empty in numbers mode.
     pub history: Vec<f32>,
-    /// The graph's fixed bottom and top, e.g. 0–100 for usage; None follows the values,
+    /// The graph's fixed bottom and top, e.g. 0–100 for load; None follows the values,
     /// always at least 10 apart (temperatures).
     pub range: Option<(f32, f32)>,
+    pub color: u32,
 }
 
-/// A memory DC with Segoe UI 13 px at `scale`, for measuring and drawing text.
+/// One overlay card: a part (CPU, GPU, RAM, VRAM) with one or two values side by side.
+#[derive(Clone, PartialEq)]
+pub struct Card {
+    pub name: &'static str,
+    pub metrics: Vec<Metric>,
+}
+
+/// A memory DC with Segoe UI at a pixel height and weight, for measuring and drawing text.
 struct TextDc {
     dc: HDC,
     font: HFONT,
@@ -334,15 +345,14 @@ struct TextDc {
 }
 
 impl TextDc {
-    fn new(scale: f32) -> Option<Self> {
+    fn new(height: i32, weight: u32) -> Option<Self> {
         unsafe {
             let dc = CreateCompatibleDC(std::ptr::null_mut());
             if dc.is_null() {
                 return None;
             }
             let face = wide("Segoe UI");
-            let size = -((13.0 * scale).round() as i32);
-            let font = CreateFontW(size, 0, 0, 0, FW_NORMAL as _, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (DEFAULT_PITCH | FF_DONTCARE) as _, face.as_ptr());
+            let font = CreateFontW(-height, 0, 0, 0, weight as _, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (DEFAULT_PITCH | FF_DONTCARE) as _, face.as_ptr());
             let old_font = SelectObject(dc, font);
             Some(Self { dc, font, old_font })
         }
@@ -414,6 +424,15 @@ fn arrange(widths: &[i32], h: i32, gap: i32, layout: Layout) -> (Vec<[i32; 4]>, 
     }
 }
 
+fn in_box(b: &[i32; 4], x: i32, y: i32) -> bool {
+    x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]
+}
+
+/// (r, g, b) of 0xRRGGBB.
+fn rgb(c: u32) -> (f32, f32, f32) {
+    ((c >> 16 & 255) as f32, (c >> 8 & 255) as f32, (c & 255) as f32)
+}
+
 /// Paints premultiplied colors front to back over one pixel.
 struct Pixel([f32; 4]);
 
@@ -433,6 +452,23 @@ impl Pixel {
     }
 }
 
+/// Text drawn in one color: its coverage over the whole canvas.
+struct Ink {
+    color: (f32, f32, f32, f32),
+    cover: Vec<f32>,
+}
+
+/// The overlay's dark box with a faint border; returns how much of the pixel is inside the
+/// border (where content goes).
+fn card_back(p: &mut Pixel, b: &[i32; 4], x: i32, y: i32, opacity: u32, radius: f32, line: f32) -> f32 {
+    let d = rounded_rect_sdf((x - b[0]) as f32 + 0.5, (y - b[1]) as f32 + 0.5, b[2] as f32, b[3] as f32, radius);
+    let inside = (0.5 - d).clamp(0.0, 1.0);
+    let inner = (0.5 - (d + line)).clamp(0.0, 1.0);
+    p.over((32.0, 32.0, 32.0, opacity.min(100) as f32 / 100.0), inside);
+    p.over((255.0, 255.0, 255.0, 0.16), inside - inner);
+    inner
+}
+
 /// Draws the badges: 4 px or square corners, Segoe UI 13 px, like the main window's header.
 /// Returns width, height and premultiplied BGRA pixels.
 pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32, layout: Layout) -> Option<(i32, i32, Vec<u8>)> {
@@ -445,9 +481,8 @@ pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32, 
     let (fill, border, ink) = match style {
         Style::Dark => ((255.0, 255.0, 255.0, 0.07), (255.0, 255.0, 255.0, 0.14), (255.0, 255.0, 255.0, 1.0)),
         Style::Light => ((255.0, 255.0, 255.0, 0.70), (0.0, 0.0, 0.0, 0.13), (27.0, 27.0, 27.0, 1.0)),
-        Style::Overlay(opacity) => ((32.0, 32.0, 32.0, opacity.min(100) as f32 / 100.0), (255.0, 255.0, 255.0, 0.16), (255.0, 255.0, 255.0, 1.0)),
     };
-    let td = TextDc::new(scale)?;
+    let td = TextDc::new(px(13.0), FW_NORMAL)?;
     let sizes: Vec<SIZE> = texts.iter().map(|t| td.size(t)).collect();
     let widths: Vec<i32> = sizes.iter().map(|s| s.cx + 2 * pad).collect();
     let (boxes, w, h) = arrange(&widths, bh, gap, layout);
@@ -460,7 +495,7 @@ pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32, 
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
-            let Some(b) = boxes.iter().find(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]) else { continue };
+            let Some(b) = boxes.iter().find(|b| in_box(b, x, y)) else { continue };
             let d = rounded_rect_sdf((x - b[0]) as f32 + 0.5, (y - b[1]) as f32 + 0.5, b[2] as f32, b[3] as f32, radius);
             let inside = (0.5 - d).clamp(0.0, 1.0);
             let inner = (0.5 - (d + line)).clamp(0.0, 1.0);
@@ -469,6 +504,65 @@ pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32, 
             p.over(border, inside - inner);
             p.over(ink, cover[(y * w + x) as usize] * inner);
             p.store(&mut out, ((y * w + x) * 4) as usize);
+        }
+    }
+    Some((w, h, out))
+}
+
+/// The overlay's numbers mode: one badge per card, the name dimmed and each value in its
+/// color ("CPU  53°  23%").
+pub(crate) fn render_tags(cards: &[Card], opacity: u32, rounded: bool, scale: f32, layout: Layout) -> Option<(i32, i32, Vec<u8>)> {
+    if cards.is_empty() {
+        return None;
+    }
+    let px = |v: f32| (v * scale).round() as i32;
+    let (pad, bh, gap, space, radius) = (px(10.0), px(26.0), px(6.0), px(9.0), if rounded { 4.0 * scale } else { 0.0 });
+    let td = TextDc::new(px(13.0), FW_NORMAL)?;
+    // Each card's pieces: (text, color), laid out left to right.
+    let pieces: Vec<Vec<(&str, (f32, f32, f32, f32))>> = cards
+        .iter()
+        .map(|c| {
+            let mut v = vec![(c.name, (255.0, 255.0, 255.0, 0.72))];
+            v.extend(c.metrics.iter().map(|m| {
+                let (r, g, b) = rgb(m.color);
+                (m.value.as_str(), (r, g, b, 1.0))
+            }));
+            v
+        })
+        .collect();
+    let widths: Vec<i32> = pieces.iter().map(|p| 2 * pad + p.iter().map(|(t, _)| td.size(t).cx).sum::<i32>() + space * (p.len() as i32 - 1)).collect();
+    let (boxes, w, h) = arrange(&widths, bh, gap, layout);
+    // One ink per piece position and color.
+    let mut inks: Vec<Ink> = Vec::new();
+    let mut groups: Vec<((f32, f32, f32, f32), Vec<(i32, i32, &str)>)> = Vec::new();
+    for (b, p) in boxes.iter().zip(&pieces) {
+        let mut x = b[0] + pad;
+        for (text, color) in p {
+            let s = td.size(text);
+            let item = (x, b[1] + (bh - s.cy) / 2, *text);
+            match groups.iter_mut().find(|g| g.0 == *color) {
+                Some(g) => g.1.push(item),
+                None => groups.push((*color, vec![item])),
+            }
+            x += s.cx + space;
+        }
+    }
+    for (color, items) in &groups {
+        inks.push(Ink { color: *color, cover: td.cover(w, h, items)? });
+    }
+
+    let line = scale.round().max(1.0);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let Some(b) = boxes.iter().find(|b| in_box(b, x, y)) else { continue };
+            let mut p = Pixel([0.0; 4]);
+            let inner = card_back(&mut p, b, x, y, opacity, radius, line);
+            let at = (y * w + x) as usize;
+            for ink in &inks {
+                p.over(ink.color, ink.cover[at] * inner);
+            }
+            p.store(&mut out, at * 4);
         }
     }
     Some((w, h, out))
@@ -483,80 +577,136 @@ fn rounded_rect_sdf(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     outside + qx.max(qy).min(0.0) - r
 }
 
-/// The overlay's graph mode: per reading a card with the name and value on top, like the
-/// badges, and the last minutes as a line in the accent color underneath. The full width holds
-/// `slots` samples; a shorter history (just started) fills it from the right.
+/// One value's graph on the canvas: its columns' line heights and color.
+struct Plot {
+    x: i32,
+    cols: i32,
+    top: f32,
+    bottom: f32,
+    pts: Vec<Option<f32>>,
+    color: (f32, f32, f32),
+}
+
+/// The overlay's graph mode: per card the part's name on top, then its values side by side
+/// (temperature left, load right), each with a small label, a big number in its color and
+/// the last minutes as a line underneath. The full width of a graph holds `slots` samples; a
+/// shorter history (just started) fills it from the right.
 /// Returns width, height and premultiplied BGRA pixels.
-pub(crate) fn render_graphs(cards: &[Card], slots: usize, opacity: u32, accent: u32, rounded: bool, scale: f32, layout: Layout) -> Option<(i32, i32, Vec<u8>)> {
+pub(crate) fn render_cards(cards: &[Card], slots: usize, opacity: u32, rounded: bool, scale: f32, layout: Layout) -> Option<(i32, i32, Vec<u8>)> {
     if cards.is_empty() {
         return None;
     }
     let px = |v: f32| (v * scale).round() as i32;
-    let (pad, cw, head, gh, gap) = (px(10.0), px(132.0), px(26.0), px(30.0), px(6.0));
-    let ch = head + gh + px(8.0);
+    let (pad, gap, half, split, graph_h) = (px(10.0), px(6.0), px(96.0), px(19.0), px(26.0));
     let radius = if rounded { 4.0 * scale } else { 0.0 };
-    let fill = (32.0, 32.0, 32.0, opacity.min(100) as f32 / 100.0);
-    let border = (255.0, 255.0, 255.0, 0.16);
-    let accent = ((accent >> 16 & 255) as f32, (accent >> 8 & 255) as f32, (accent & 255) as f32);
+    let names = TextDc::new(px(13.0), FW_NORMAL)?;
+    let labels = TextDc::new(px(11.0), FW_NORMAL)?;
+    let big = TextDc::new(px(18.0), FW_SEMIBOLD)?;
+    // Rows inside a card, from the top.
+    let name_y = px(8.0);
+    let label_y = name_y + names.size("CPU").cy + px(2.0);
+    let big_y = label_y + labels.size("Temp").cy;
+    let graph_y = big_y + big.size("53°").cy + px(4.0);
+    let ch = graph_y + graph_h + px(9.0);
 
-    let td = TextDc::new(scale)?;
-    let (boxes, w, h) = arrange(&vec![cw; cards.len()], ch, gap, layout);
-    // Names on the left (dimmed), values on the right.
-    let names: Vec<(i32, i32, &str)> = boxes.iter().zip(cards).map(|(b, c)| (b[0] + pad, b[1] + (head - td.size(&c.label).cy) / 2, c.label.as_str())).collect();
-    let values: Vec<(i32, i32, &str)> = boxes
+    let widths: Vec<i32> = cards
         .iter()
-        .zip(cards)
-        .map(|(b, c)| {
-            let s = td.size(&c.value);
-            (b[0] + b[2] - pad - s.cx, b[1] + (head - s.cy) / 2, c.value.as_str())
+        .map(|c| {
+            let n = c.metrics.len().max(1) as i32;
+            2 * pad + n * half + (n - 1) * split
         })
         .collect();
-    let (names, values) = (td.cover(w, h, &names)?, td.cover(w, h, &values)?);
+    let (boxes, w, h) = arrange(&widths, ch, gap, layout);
 
-    // Each card's line: one point per pixel column of the graph area (None = no data yet),
-    // in the card's own coordinates.
-    let cols = (cw - 2 * pad).max(2);
-    let (top, bottom) = (head as f32 + 2.0 * scale, (head + gh) as f32);
-    let lines: Vec<Vec<Option<f32>>> = cards.iter().map(|c| graph_line(&c.history, c.range, slots, cols as usize, top, bottom)).collect();
-    let half = 0.8 * scale; // half the line width
+    // Where each value goes; stacked cards share the widest width, so values spread out.
+    let mut name_items = Vec::new();
+    let mut label_items = Vec::new();
+    let mut value_groups: Vec<(u32, Vec<(i32, i32, &str)>)> = Vec::new();
+    let mut plots: Vec<Vec<Plot>> = Vec::new();
+    let mut dividers: Vec<Vec<i32>> = Vec::new();
+    for (b, c) in boxes.iter().zip(cards) {
+        name_items.push((b[0] + pad, b[1] + name_y, c.name));
+        let n = c.metrics.len().max(1) as i32;
+        let hw = (b[2] - 2 * pad - (n - 1) * split) / n;
+        let mut card_plots = Vec::new();
+        let mut card_dividers = Vec::new();
+        for (j, m) in c.metrics.iter().enumerate() {
+            let hx = b[0] + pad + j as i32 * (hw + split);
+            if j > 0 {
+                card_dividers.push(hx - split / 2 - 1);
+            }
+            label_items.push((hx, b[1] + label_y, m.label));
+            let item = (hx, b[1] + big_y, m.value.as_str());
+            match value_groups.iter_mut().find(|g| g.0 == m.color) {
+                Some(g) => g.1.push(item),
+                None => value_groups.push((m.color, vec![item])),
+            }
+            let (top, bottom) = ((b[1] + graph_y) as f32 + 1.0, (b[1] + graph_y + graph_h) as f32);
+            card_plots.push(Plot {
+                x: hx,
+                cols: hw.max(2),
+                top,
+                bottom,
+                pts: graph_line(&m.history, m.range, slots, hw.max(2) as usize, top, bottom),
+                color: rgb(m.color),
+            });
+        }
+        plots.push(card_plots);
+        dividers.push(card_dividers);
+    }
+    let mut inks = vec![
+        Ink { color: (255.0, 255.0, 255.0, 0.72), cover: names.cover(w, h, &name_items)? },
+        Ink { color: (255.0, 255.0, 255.0, 0.60), cover: labels.cover(w, h, &label_items)? },
+    ];
+    for (color, items) in &value_groups {
+        let (r, g, b) = rgb(*color);
+        inks.push(Ink { color: (r, g, b, 1.0), cover: big.cover(w, h, items)? });
+    }
 
     let line = scale.round().max(1.0);
+    let half_line = 0.8 * scale; // half the graph line's width
     let mut out = vec![0u8; (w * h * 4) as usize];
     for y in 0..h {
         for x in 0..w {
-            let Some(i) = boxes.iter().position(|b| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3]) else { continue };
-            let b = boxes[i];
-            let (lx, ly) = (x - b[0], y - b[1]);
-            let d = rounded_rect_sdf(lx as f32 + 0.5, ly as f32 + 0.5, b[2] as f32, b[3] as f32, radius);
-            let inside = (0.5 - d).clamp(0.0, 1.0);
-            let inner = (0.5 - (d + line)).clamp(0.0, 1.0);
+            let Some(i) = boxes.iter().position(|b| in_box(b, x, y)) else { continue };
+            let b = &boxes[i];
             let mut p = Pixel([0.0; 4]);
-            p.over(fill, inside);
-            p.over(border, inside - inner);
-            // The graph: a soft fill under the line, then the line itself.
-            let col = lx - pad;
-            let pts = &lines[i];
-            let (fx, fy) = (col as f32 + 0.5, ly as f32 + 0.5);
-            if col >= 0 && col < cols {
-                if let Some(yl) = pts[col as usize] {
-                    if fy > yl {
-                        let fade = 1.0 - ((fy - yl) / (bottom - yl).max(1.0)).min(1.0);
-                        p.over((accent.0, accent.1, accent.2, 0.10 + 0.22 * fade), (bottom - fy + 0.5).clamp(0.0, 1.0) * inner);
+            let inner = card_back(&mut p, b, x, y, opacity, radius, line);
+            // A thin line between the values.
+            if dividers[i].contains(&x) && y >= b[1] + label_y && y < b[1] + graph_y + graph_h {
+                p.over((255.0, 255.0, 255.0, 0.12), inner);
+            }
+            let fy = y as f32 + 0.5;
+            for plot in &plots[i] {
+                let col = x - plot.x;
+                if col < -2 || col > plot.cols + 1 || fy < plot.top - 3.0 || fy > plot.bottom + 1.0 {
+                    continue;
+                }
+                let (r, g, bl) = plot.color;
+                // A soft fill under the line, then the line itself.
+                if col >= 0 && col < plot.cols {
+                    if let Some(yl) = plot.pts[col as usize] {
+                        if fy > yl {
+                            let fade = 1.0 - ((fy - yl) / (plot.bottom - yl).max(1.0)).min(1.0);
+                            p.over((r, g, bl, 0.10 + 0.22 * fade), (plot.bottom - fy + 0.5).clamp(0.0, 1.0) * inner);
+                        }
                     }
                 }
-            }
-            let mut dist = f32::MAX;
-            for k in (col - 2).max(0)..=(col + 2).min(cols - 2) {
-                if let (Some(y0), Some(y1)) = (pts[k as usize], pts[k as usize + 1]) {
-                    dist = dist.min(segment_distance(fx, fy, k as f32 + 0.5, y0, k as f32 + 1.5, y1));
+                let lx = (x - plot.x) as f32 + 0.5;
+                let mut dist = f32::MAX;
+                for k in (col - 2).max(0)..=(col + 2).min(plot.cols - 2) {
+                    if let (Some(y0), Some(y1)) = (plot.pts[k as usize], plot.pts[k as usize + 1]) {
+                        dist = dist.min(segment_distance(lx, fy, k as f32 + 0.5, y0, k as f32 + 1.5, y1));
+                    }
+                }
+                if dist < f32::MAX {
+                    p.over((r, g, bl, 1.0), (half_line + 0.5 - dist).clamp(0.0, 1.0) * inner);
                 }
             }
-            if dist < f32::MAX {
-                p.over((accent.0, accent.1, accent.2, 1.0), (half + 0.5 - dist).clamp(0.0, 1.0) * inner);
-            }
             let at = (y * w + x) as usize;
-            p.over((255.0, 255.0, 255.0, 0.72), names[at] * inner);
-            p.over((255.0, 255.0, 255.0, 1.0), values[at] * inner);
+            for ink in &inks {
+                p.over(ink.color, ink.cover[at] * inner);
+            }
             p.store(&mut out, at * 4);
         }
     }

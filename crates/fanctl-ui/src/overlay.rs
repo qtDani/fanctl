@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::sys::wide;
-use crate::taskbar::{present, render, render_graphs, Card, Layout, Style};
+use crate::taskbar::{present, render_cards, render_tags, Card, Layout};
 
 const CLASS: &str = "fanctl.overlay";
 
@@ -101,18 +101,17 @@ thread_local! {
 /// What the overlay shows.
 #[derive(Clone, PartialEq)]
 pub enum Content {
-    /// Badges like the taskbar's ("CPU  53°", "RAM  12.3 GB").
-    Numbers(Vec<String>),
-    /// A card with a graph per reading: the cards, how many samples the graph's width holds,
-    /// and the line color.
-    Graphs(Vec<Card>, usize, u32),
+    /// A badge per card, its values in their colors ("CPU  53°  23%").
+    Numbers(Vec<Card>),
+    /// Cards with a big number and a graph per value, and how many samples a graph's width
+    /// holds.
+    Graphs(Vec<Card>, usize),
 }
 
 impl Content {
     fn is_empty(&self) -> bool {
         match self {
-            Content::Numbers(t) => t.is_empty(),
-            Content::Graphs(c, _, _) => c.is_empty(),
+            Content::Numbers(c) | Content::Graphs(c, _) => c.is_empty(),
         }
     }
 }
@@ -163,8 +162,8 @@ impl Overlay {
                 _ => {
                     let scale = dpi as f32 / 96.0 * size as f32 / 100.0;
                     let drawn = match &look.content {
-                        Content::Numbers(texts) => render(texts, Style::Overlay(opacity), rounded, scale, layout),
-                        Content::Graphs(cards, slots, accent) => render_graphs(cards, *slots, opacity, *accent, rounded, scale, layout),
+                        Content::Numbers(cards) => render_tags(cards, opacity, rounded, scale, layout),
+                        Content::Graphs(cards, slots) => render_cards(cards, *slots, opacity, rounded, scale, layout),
                     };
                     let Some((w, h, pixels)) = drawn else { return };
                     if !present(self.hwnd, w, h, &pixels) {

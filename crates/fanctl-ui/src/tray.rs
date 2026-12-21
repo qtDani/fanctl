@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::flyout::{closed_marker, tick_ms};
 use crate::overlay::{self, Content, Overlay};
 use crate::settings::Settings;
-use crate::taskbar::{Badges, Card, Layout};
+use crate::taskbar::{Badges, Card, Layout, Metric, TEMP_COLOR};
 use crate::{ipc, settings, sys, theme};
 
 const WHITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_white_32.rgba"));
@@ -223,22 +223,33 @@ impl Live {
     }
 }
 
-/// The chosen readings that have a value, in the usual order (CPU, GPU, memory).
-fn cards(ids: &[String], live: &Live) -> Vec<Card> {
-    settings::READINGS
+/// The overlay's cards: CPU and GPU with their temperature (orange) and load (accent color)
+/// side by side, then RAM and VRAM. Only the chosen readings that have a value; histories
+/// only for graph mode.
+fn overlay_cards(ids: &[String], live: &Live, accent: u32, graph: bool) -> Vec<Card> {
+    let parts: [(&'static str, &[&'static str]); 4] = [("CPU", &["cpu.temp", "cpu.load"]), ("GPU", &["gpu.temp", "gpu.load"]), ("RAM", &["ram"]), ("VRAM", &["vram"])];
+    parts
         .iter()
-        .filter(|id| ids.iter().any(|i| i == *id))
-        .filter_map(|id| {
-            let r = reading(id, &live.snap)?;
-            let history = live.history.get(id).map(|h| h.iter().copied().collect()).unwrap_or_default();
-            Some(Card { label: r.label.into(), value: r.value, history, range: r.range })
+        .filter_map(|&(name, readings)| {
+            let metrics: Vec<Metric> = readings
+                .iter()
+                .copied()
+                .filter(|id| ids.iter().any(|i| i == id))
+                .filter_map(|id| {
+                    let r = reading(id, &live.snap)?;
+                    let temp = id.ends_with(".temp");
+                    Some(Metric {
+                        label: if temp { "Temp" } else if id.ends_with(".load") { "Load" } else { "Used" },
+                        value: r.value,
+                        history: if graph { live.history.get(&id).map(|h| h.iter().copied().collect()).unwrap_or_default() } else { Vec::new() },
+                        range: r.range,
+                        color: if temp { TEMP_COLOR } else { accent },
+                    })
+                })
+                .collect();
+            (!metrics.is_empty()).then_some(Card { name, metrics })
         })
         .collect()
-}
-
-/// Badge text, e.g. "CPU  53°".
-fn badge(c: &Card) -> String {
-    format!("{}  {}", c.label, c.value)
 }
 
 /// Puts the readings where the settings say: temperature badges on the taskbar, the overlay,
@@ -251,25 +262,27 @@ fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, live
         "both" => (true, true),
         _ => (false, false),
     };
-    let texts: Vec<String> = if bar { cards(&taskbar_readings(&prefs.tray_shows), live).iter().map(badge).collect() } else { Vec::new() };
-    let on_taskbar = badges.update(&texts, dark, prefs.rounded, &prefs.taskbar_on);
-    let shown = if float { cards(&prefs.overlay_readings, live) } else { Vec::new() };
-    let content = if prefs.overlay_graph {
-        Content::Graphs(shown, GRAPH_SLOTS, theme::ACCENTS[prefs.accent.min(theme::ACCENTS.len() - 1)].0)
+    // Taskbar badges: "CPU  53°".
+    let texts: Vec<String> = if bar {
+        taskbar_readings(&prefs.tray_shows).iter().filter_map(|id| reading(id, &live.snap)).map(|r| format!("{}  {}", r.label, r.value)).collect()
     } else {
-        Content::Numbers(shown.iter().map(badge).collect())
+        Vec::new()
     };
+    let on_taskbar = badges.update(&texts, dark, prefs.rounded, &prefs.taskbar_on);
+    let accent = theme::ACCENTS[prefs.accent.min(theme::ACCENTS.len() - 1)].0;
+    let shown = if float { overlay_cards(&prefs.overlay_readings, live, accent, prefs.overlay_graph) } else { Vec::new() };
+    let content = if prefs.overlay_graph { Content::Graphs(shown, GRAPH_SLOTS) } else { Content::Numbers(shown) };
     let layout = if prefs.overlay_column { Layout::Column } else { Layout::Row };
     overlay.update(content, layout, prefs.rounded, prefs.overlay_opacity, prefs.overlay_size);
     if on_taskbar { None } else { icon_text(&prefs.tray_shows, &live.snap) }
 }
 
 /// The taskbar badges' readings: "cpu", "gpu" or "both" temperatures.
-fn taskbar_readings(shows: &str) -> Vec<String> {
+fn taskbar_readings(shows: &str) -> &'static [&'static str] {
     match shows {
-        "cpu" => vec!["cpu.temp".into()],
-        "gpu" => vec!["gpu.temp".into()],
-        _ => vec!["cpu.temp".into(), "gpu.temp".into()],
+        "cpu" => &["cpu.temp"],
+        "gpu" => &["gpu.temp"],
+        _ => &["cpu.temp", "gpu.temp"],
     }
 }
 

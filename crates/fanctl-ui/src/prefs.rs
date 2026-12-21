@@ -165,7 +165,7 @@ impl App {
                 settings::save(s);
             }
             if s.overlay_graph {
-                theme::muted(ui, &th, "Each reading with a line of the last 5 minutes underneath, in your accent color. Usage and memory use a fixed scale (0-100%, 0 to all of it); temperatures zoom to their recent range.");
+                theme::muted(ui, &th, "CPU and GPU each get one card: temperature on the left in orange, load on the right in your accent color, each with a line of the last 5 minutes. Load and memory use a fixed scale (0-100%, 0 to all of it); temperatures zoom to their recent range.");
             }
             let mut pinned = crate::overlay::pinned();
             if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
