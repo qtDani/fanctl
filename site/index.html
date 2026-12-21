@@ -79,12 +79,14 @@
 
   <h2 id="hardware">Supported hardware</h2>
   <table>
-    <tr><th>Motherboard fans</th><td>Gigabyte boards with an ITE IT8696E or IT87952E chip, such as recent AM5 B850/X870 boards. Any normal 3- or 4-pin fan works, including through splitters and daisy chains.</td></tr>
-    <tr><th>Graphics card fans</th><td>NVIDIA, through the driver's NVML API.</td></tr>
+    <tr><th>Motherboard fans</th><td>Gigabyte boards with an ITE IT8696E (plus IT87952E) chip, such as recent AM5 B850/X870 boards.</td></tr>
+    <tr><th>Fans</th><td>Any 3- or 4-pin fan on a motherboard fan header, also through splitters, daisy chains and hubs that take their speed from the motherboard, and AIOs whose pump and fans plug into the motherboard. 4-pin (PWM) fans give the finest control.</td></tr>
+    <tr><th>Graphics card</th><td>NVIDIA, through the driver's NVML API: fans, temperature, usage and VRAM.</td></tr>
     <tr><th>CPU temperature</th><td>AMD Ryzen, Zen 2 and newer.</td></tr>
-    <tr><th>Lighting</th><td>Gigabyte ITE USB RGB controllers and ASUS NVIDIA graphics cards.</td></tr>
-    <tr><th>Not supported yet</th><td>Nuvoton chips (most ASUS and MSI boards), and fan kits with their own USB hub, such as L-Connect, iCUE LINK or NZXT. On those PCs Fanctl still controls NVIDIA GPU fans.</td></tr>
+    <tr><th>Lighting</th><td>Anything on the motherboard's 5V ARGB (3-pin) and 12V RGB (4-pin) headers on Gigabyte boards with an ITE RGB controller (IT5711, IT8297, IT5702), and ASUS NVIDIA cards with the ENE lighting chip (ROG Astral, Strix, TUF).</td></tr>
+    <tr><th>Not supported yet</th><td>Nuvoton chips (most ASUS, MSI and ASRock boards), Intel CPU temperature, AMD and Intel graphics cards, RAM lighting, and fans or lighting run by their own USB controller (Lian Li L-Connect, Corsair iCUE / iCUE LINK, NZXT). On those PCs Fanctl still controls NVIDIA GPU fans.</td></tr>
   </table>
+  <p class="note">In the app, Settings → Hardware shows what Fanctl found on your PC.</p>
 
   <h2>Install</h2>
   <ol>

@@ -8,7 +8,7 @@ Fan curves and RGB lighting for Windows, in a small native app.
 - **Researched presets:** Quiet, Balanced and Performance, with heavy smoothing for the temperature spikes of Ryzen X3D CPUs, and zero-RPM GPU fans at idle.
 - **Safe:** fan control runs in a Windows service. If the service stops, crashes or the PC goes to sleep, every fan goes back to the BIOS and graphics-driver curves.
 - **Lighting:** colours and themes for the motherboard ARGB headers and the graphics card, from [Duce](https://github.com/qtDani/Duce).
-- **Taskbar and overlay:** CPU and GPU temperatures can sit next to the tray icons as small badges, on the taskbars you pick, and/or in an always-on-top overlay you can drag anywhere and pin. A quick panel gives one-click manual control.
+- **Taskbar and overlay:** CPU and GPU temperatures can sit next to the tray icons as small badges, on the taskbars you pick. An always-on-top overlay can also show CPU and GPU usage, RAM and VRAM, as numbers or 5-minute graphs, in a row or a column; drag it anywhere and pin it. A quick panel gives one-click manual control.
 
 ## Download
 
@@ -25,14 +25,39 @@ The installer isn't code-signed yet, so Windows SmartScreen may ask you to confi
 
 | Part | Support |
 |---|---|
-| Motherboard fans | Gigabyte boards with an **ITE IT8696E** or **IT87952E** Super I/O, such as recent AM5 B850/X870 boards. |
+| Motherboard fans | Gigabyte boards with an **ITE IT8696E** (plus **IT87952E**) Super I/O, such as recent AM5 B850/X870 boards. |
 | CPU temperature | AMD Ryzen (Zen 2 and newer): Tctl and per-CCD temperatures. |
-| Graphics card fans | NVIDIA, through NVML (the driver's own API). |
-| Lighting | Gigabyte ITE USB RGB controllers (motherboard ARGB headers) and ASUS NVIDIA cards. |
+| Graphics card | NVIDIA, through NVML (the driver's own API): fans, temperature, usage and VRAM. |
+| Lighting | Gigabyte ITE USB RGB controllers (**IT5711**, **IT8297**, **IT5702**) on the motherboard, and ASUS NVIDIA cards with the ENE lighting chip. |
 
-Any normal 3- or 4-pin fan on a motherboard header works, including through splitters, hubs or daisy chains. Kits that bring their own USB controller (Lian Li L-Connect, Corsair iCUE LINK, NZXT) aren't supported.
+Settings → Hardware in the app shows what Fanctl found on your PC.
 
-On other motherboards (for example ASUS or MSI, which use Nuvoton chips), Fanctl still controls NVIDIA graphics-card fans and shows temperatures. Pull requests that add more chips are welcome.
+### Buying new parts
+
+**Fans**
+- ✅ Any 3-pin or 4-pin fan plugged into a motherboard fan header (CPU_FAN, SYS_FAN, pump), also through splitters, daisy chains and hubs that take their speed from the motherboard. 4-pin (PWM) fans give the finest control.
+- ✅ AIO coolers whose pump and fans plug into motherboard headers.
+- ❌ Fans and AIOs run by their own USB controller and app, such as Lian Li L-Connect, Corsair iCUE and iCUE LINK, or NZXT CAM.
+
+**Lighting**
+- ✅ Anything on the motherboard's lighting headers: 5V 3-pin addressable (ARGB) and 12V 4-pin RGB fans and strips, also through splitters and daisy chains. Needs a Gigabyte board with one of the ITE RGB controllers above.
+- ✅ ASUS NVIDIA graphics cards with the ENE lighting chip, such as ROG Astral, ROG Strix and TUF.
+- ❌ Lighting run by its own USB controller (Lian Li, Corsair, NZXT), RAM lighting, and other graphics card brands.
+
+**Main parts**
+- ✅ Motherboard: Gigabyte with the ITE IT8696E fan chip. ❌ ASUS, MSI and ASRock boards use Nuvoton chips, not supported yet: their fans stay on the BIOS curve, while graphics card fans and temperatures still work.
+- ✅ CPU: AMD Ryzen, Zen 2 and newer. ❌ Intel CPUs (no CPU temperature yet).
+- ✅ Graphics card: NVIDIA. ❌ AMD Radeon and Intel Arc.
+
+Pull requests that add more chips are welcome.
+
+### Where the readings come from
+
+- **CPU temperature:** the CPU's own thermal registers (AMD SMN), read through the signed PawnIO driver. The same registers LibreHardwareMonitor and HWiNFO read.
+- **Motherboard temperatures and fan speeds:** the ITE fan chip, through PawnIO, with LibreHardwareMonitor's register map.
+- **Graphics card temperature, fans, usage and VRAM:** NVIDIA's NVML, the driver's own API (the one nvidia-smi uses).
+- **CPU usage:** Windows' `% Processor Utility` counter, the number Task Manager shows.
+- **RAM:** Windows' memory status (installed minus available), as in Task Manager.
 
 ## Build
 
