@@ -402,3 +402,165 @@ fn rounded_rect_sdf(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
     let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt();
     outside + qx.max(qy).min(0.0) - r
 }
+
+/// One temperature in the overlay's graph mode.
+#[derive(Clone, PartialEq)]
+pub struct Card {
+    /// "CPU" or "GPU".
+    pub label: String,
+    /// "53°" (in the chosen unit).
+    pub value: String,
+    /// The recent temperatures in °C, oldest first; the newest sits at the right edge.
+    pub history: Vec<f32>,
+}
+
+/// The overlay's graph mode: per temperature a card with the name and value on top, like the
+/// badges, and the last minutes as a line in the accent color underneath. The full width holds
+/// `slots` samples; a shorter history (just started) fills it from the right.
+/// Returns width, height and premultiplied BGRA pixels.
+pub(crate) fn render_graphs(cards: &[Card], slots: usize, opacity: u32, accent: u32, rounded: bool, scale: f32) -> Option<(i32, i32, Vec<u8>)> {
+    if cards.is_empty() {
+        return None;
+    }
+    let px = |v: f32| (v * scale).round() as i32;
+    let (pad, cw, head, gh, gap) = (px(10.0), px(132.0), px(26.0), px(30.0), px(6.0));
+    let h = head + gh + px(8.0);
+    let n = cards.len() as i32;
+    let w = n * cw + (n - 1) * gap;
+    let radius = if rounded { 4.0 * scale } else { 0.0 };
+    let fill = (32.0, 32.0, 32.0, opacity.min(100) as f32 / 100.0);
+    let border = (255.0, 255.0, 255.0, 0.16);
+    let (ar, ag, ab) = ((accent >> 16 & 255) as f32, (accent >> 8 & 255) as f32, (accent & 255) as f32);
+
+    // Text coverage, white on black with grayscale anti-aliasing: names, then values.
+    let (names, values) = unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let face = wide("Segoe UI");
+        let font = CreateFontW(-px(13.0), 0, 0, 0, FW_NORMAL as _, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (DEFAULT_PITCH | FF_DONTCARE) as _, face.as_ptr());
+        let old_font = SelectObject(dc, font);
+        let (bmp, bits) = dib(dc, w, h);
+        let mut out = None;
+        if !bmp.is_null() {
+            let old_bmp = SelectObject(dc, bmp);
+            SetTextColor(dc, 0x00FF_FFFF);
+            SetBkMode(dc, TRANSPARENT as _);
+            let pass = |values: bool| -> Vec<f32> {
+                std::ptr::write_bytes(bits, 0, (w * h * 4) as usize);
+                for (i, c) in cards.iter().enumerate() {
+                    let t: Vec<u16> = (if values { &c.value } else { &c.label }).encode_utf16().collect();
+                    let mut s = SIZE { cx: 0, cy: 0 };
+                    GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32, &mut s);
+                    let left = i as i32 * (cw + gap);
+                    let x = if values { left + cw - pad - s.cx } else { left + pad };
+                    TextOutW(dc, x, (head - s.cy) / 2, t.as_ptr(), t.len() as i32);
+                }
+                GdiFlush();
+                std::slice::from_raw_parts(bits, (w * h * 4) as usize).chunks_exact(4).map(|p| p[0].max(p[1]).max(p[2]) as f32 / 255.0).collect()
+            };
+            out = Some((pass(false), pass(true)));
+            SelectObject(dc, old_bmp);
+            DeleteObject(bmp);
+        }
+        SelectObject(dc, old_font);
+        DeleteObject(font);
+        DeleteDC(dc);
+        out?
+    };
+
+    // Each card's line: one point per pixel column of the graph area (None = no data yet).
+    let cols = (cw - 2 * pad).max(2);
+    let (top, bottom) = (head as f32 + 2.0 * scale, (head + gh) as f32);
+    let lines: Vec<Vec<Option<f32>>> = cards.iter().map(|c| graph_line(&c.history, slots, cols as usize, top, bottom)).collect();
+    let half = 0.8 * scale; // half the line width
+
+    let line = scale.round().max(1.0);
+    let mut out = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = x / (cw + gap);
+            let left = i * (cw + gap);
+            if x - left >= cw {
+                continue; // the gap between cards
+            }
+            let d = rounded_rect_sdf(x as f32 + 0.5 - left as f32, y as f32 + 0.5, cw as f32, h as f32, radius);
+            let inside = (0.5 - d).clamp(0.0, 1.0);
+            let inner = (0.5 - (d + line)).clamp(0.0, 1.0);
+            let mut acc = [0.0f32; 4]; // premultiplied r, g, b, a
+            let mut over = |c: (f32, f32, f32, f32), cov: f32| {
+                let a = c.3 * cov;
+                acc = [c.0 * a + acc[0] * (1.0 - a), c.1 * a + acc[1] * (1.0 - a), c.2 * a + acc[2] * (1.0 - a), a + acc[3] * (1.0 - a)];
+            };
+            over(fill, inside);
+            over(border, inside - inner);
+            // The graph: a soft fill under the line, then the line itself.
+            let col = x - left - pad;
+            let pts = &lines[i as usize];
+            let (fx, fy) = (col as f32 + 0.5, y as f32 + 0.5);
+            if col >= 0 && col < cols {
+                if let Some(yl) = pts[col as usize] {
+                    if fy > yl {
+                        let fade = 1.0 - ((fy - yl) / (bottom - yl).max(1.0)).min(1.0);
+                        over((ar, ag, ab, 0.10 + 0.22 * fade), (bottom - fy + 0.5).clamp(0.0, 1.0) * inner);
+                    }
+                }
+            }
+            let mut dist = f32::MAX;
+            for k in (col - 2).max(0)..=(col + 2).min(cols - 2) {
+                if let (Some(y0), Some(y1)) = (pts[k as usize], pts[k as usize + 1]) {
+                    dist = dist.min(segment_distance(fx, fy, k as f32 + 0.5, y0, k as f32 + 1.5, y1));
+                }
+            }
+            if dist < f32::MAX {
+                over((ar, ag, ab, 1.0), (half + 0.5 - dist).clamp(0.0, 1.0) * inner);
+            }
+            let p = (y * w + x) as usize;
+            over((255.0, 255.0, 255.0, 0.72), names[p] * inner);
+            over((255.0, 255.0, 255.0, 1.0), values[p] * inner);
+            let o = p * 4;
+            out[o] = acc[2].round() as u8;
+            out[o + 1] = acc[1].round() as u8;
+            out[o + 2] = acc[0].round() as u8;
+            out[o + 3] = (acc[3] * 255.0).round() as u8;
+        }
+    }
+    Some((w, h, out))
+}
+
+/// The y of the line at each of `cols` columns between `top` and `bottom`. The newest sample
+/// is at the last column and the full width spans `slots` samples. The scale follows the
+/// samples, but always spans at least 10 °C so small wobbles stay small.
+fn graph_line(history: &[f32], slots: usize, cols: usize, top: f32, bottom: f32) -> Vec<Option<f32>> {
+    let n = history.len().min(slots);
+    let samples = &history[history.len() - n..];
+    if n < 2 {
+        return vec![None; cols];
+    }
+    let lo = samples.iter().copied().fold(f32::MAX, f32::min);
+    let hi = samples.iter().copied().fold(f32::MIN, f32::max);
+    let mid = (lo + hi) / 2.0;
+    let span = (hi - lo).max(10.0) * 1.15;
+    let (lo, hi) = (mid - span / 2.0, mid + span / 2.0);
+    let first = (slots - n) as f32; // the slot of the oldest sample
+    (0..cols)
+        .map(|c| {
+            let slot = c as f32 / (cols - 1) as f32 * (slots - 1) as f32;
+            if slot < first {
+                return None;
+            }
+            let at = slot - first;
+            let (a, frac) = (at.floor() as usize, at.fract());
+            let v = if a + 1 < n { samples[a] + (samples[a + 1] - samples[a]) * frac } else { samples[n - 1] };
+            Some(bottom - (v - lo) / (hi - lo) * (bottom - top))
+        })
+        .collect()
+}
+
+/// Distance from (px, py) to the segment (x0, y0)-(x1, y1).
+fn segment_distance(px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let (dx, dy) = (x1 - x0, y1 - y0);
+    let t = (((px - x0) * dx + (py - y0) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    ((px - x0 - t * dx).powi(2) + (py - y0 - t * dy).powi(2)).sqrt()
+}

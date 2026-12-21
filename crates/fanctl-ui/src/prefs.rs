@@ -119,7 +119,17 @@ impl App {
             if s.temps_as != "taskbar" {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
-                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart.");
+                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart, and never goes past the edge of a screen.");
+                ui.add_space(4.0);
+                ui.label(RichText::new("Show").small().color(th.muted));
+                let mut i = usize::from(s.overlay_graph);
+                if theme::segmented(ui, &th, 300.0, &["Numbers", "Graph"], &mut i) {
+                    s.overlay_graph = i == 1;
+                    settings::save(s);
+                }
+                if s.overlay_graph {
+                    theme::muted(ui, &th, "Each temperature with a line of the last 5 minutes underneath, in your accent color.");
+                }
                 let mut pinned = crate::overlay::pinned();
                 if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
                     crate::overlay::set_pinned(pinned);

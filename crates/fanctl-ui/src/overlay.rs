@@ -2,7 +2,9 @@
 //! The temperature overlay: the same badges as on the taskbar, in a small window that stays on
 //! top of everything, games included when they run borderless or windowed (exclusive fullscreen
 //! hides it). Drag it anywhere on any screen; click it for the quick panel; right-click it to
-//! pin it (it can't be dragged then) or unpin it. The tray menu and Settings can too.
+//! pin it (it can't be dragged then) or unpin it. The tray menu and Settings can too. It never
+//! goes past the edge of a screen. It shows the badges' numbers, or a small graph per
+//! temperature.
 //!
 //! Where it is lives in %APPDATA%\fanctl\overlay.txt, so it comes back there after a restart:
 //! a line "x,y" once it has been dragged (none = the top-left of the main screen) and a line
@@ -11,12 +13,12 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
+use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::sys::wide;
-use crate::taskbar::{present, render, Style};
+use crate::taskbar::{present, render, render_graphs, Card, Style};
 
 const CLASS: &str = "fanctl.overlay";
 
@@ -83,9 +85,28 @@ thread_local! {
     static PINNED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// What the overlay shows.
+#[derive(Clone, PartialEq)]
+pub enum Content {
+    /// The badges, as on the taskbar ("CPU  53°").
+    Numbers(Vec<String>),
+    /// A card with a graph per temperature: the cards, how many samples the graph's width
+    /// holds, and the line color.
+    Graphs(Vec<Card>, usize, u32),
+}
+
+impl Content {
+    fn is_empty(&self) -> bool {
+        match self {
+            Content::Numbers(t) => t.is_empty(),
+            Content::Graphs(c, _, _) => c.is_empty(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct Look {
-    texts: Vec<String>,
+    content: Content,
     rounded: bool,
     opacity: u32,
     size: u32,
@@ -102,9 +123,9 @@ impl Overlay {
         Self { hwnd: std::ptr::null_mut(), drawn: None }
     }
 
-    /// Shows `texts` (none = hidden) with the background `opacity` and `size` (both percent).
-    pub fn update(&mut self, texts: &[String], rounded: bool, opacity: u32, size: u32) {
-        if texts.is_empty() {
+    /// Shows `content` (nothing = hidden) with the background `opacity` and `size` (both percent).
+    pub fn update(&mut self, content: Content, rounded: bool, opacity: u32, size: u32) {
+        if content.is_empty() {
             self.destroy();
             return;
         }
@@ -122,12 +143,16 @@ impl Overlay {
                 return;
             }
             let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd).max(96);
-            let look = Look { texts: texts.to_vec(), rounded, opacity, size, dpi };
+            let look = Look { content, rounded, opacity, size, dpi };
             let (w, h) = match &self.drawn {
                 Some((l, w, h)) if *l == look => (*w, *h),
                 _ => {
                     let scale = dpi as f32 / 96.0 * size as f32 / 100.0;
-                    let Some((w, h, pixels)) = render(texts, Style::Overlay(opacity), rounded, scale) else { return };
+                    let drawn = match &look.content {
+                        Content::Numbers(texts) => render(texts, Style::Overlay(opacity), rounded, scale),
+                        Content::Graphs(cards, slots, accent) => render_graphs(cards, *slots, opacity, *accent, rounded, scale),
+                    };
+                    let Some((w, h, pixels)) = drawn else { return };
                     if !present(self.hwnd, w, h, &pixels) {
                         return;
                     }
@@ -135,10 +160,17 @@ impl Overlay {
                     (w, h)
                 }
             };
-            // Where it was left, or the top-left of the main screen while that place is off
-            // every screen (a monitor unplugged, or not awake yet at login). Re-asserting
-            // "topmost" each time keeps it above windows that also want to be on top.
-            let (x, y) = place.at.filter(|&(x, y)| on_screen(x, y, w, h)).unwrap_or_else(|| default_position(dpi));
+            // Where it was left, kept whole on the screen it is mostly on (it may have grown,
+            // or been saved half off an edge), or the top-left of the main screen while that
+            // place is off every screen (a monitor unplugged, or not awake yet at login).
+            // Re-asserting "topmost" each time keeps it above windows that also want to be on top.
+            let (x, y) = match place.at.filter(|&(x, y)| on_screen(x, y, w, h)) {
+                Some((x, y)) => {
+                    let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
+                    inside(x, y, w, h, MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST))
+                }
+                None => default_position(dpi),
+            };
             SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     }
@@ -161,6 +193,19 @@ impl Drop for Overlay {
 fn on_screen(x: i32, y: i32, w: i32, h: i32) -> bool {
     let r = RECT { left: x, top: y, right: x + w, bottom: y + h };
     !unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONULL) }.is_null()
+}
+
+/// (x, y) moved so a w×h box at it lies entirely on monitor `mon`.
+fn inside(x: i32, y: i32, w: i32, h: i32, mon: HMONITOR) -> (i32, i32) {
+    unsafe {
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(mon, &mut mi) == 0 {
+            return (x, y);
+        }
+        let m = mi.rcMonitor;
+        (x.min(m.right - w).max(m.left), y.min(m.bottom - h).max(m.top))
+    }
 }
 
 fn default_position(dpi: u32) -> (i32, i32) {
@@ -253,7 +298,13 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     let (dx, dy) = (now.x - start.x, now.y - start.y);
                     // Pinned: a press is only ever a click.
                     if !PINNED.get() && (moved || dx.abs() + dy.abs() > 3) {
-                        SetWindowPos(h, std::ptr::null_mut(), win.x + dx, win.y + dy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        // It stays whole on the screen under the cursor, so it can't be
+                        // dragged past an edge but still moves from one monitor to another.
+                        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                        GetWindowRect(h, &mut r);
+                        let (w, ht) = (r.right - r.left, r.bottom - r.top);
+                        let (x, y) = inside(win.x + dx, win.y + dy, w, ht, MonitorFromPoint(now, MONITOR_DEFAULTTONEAREST));
+                        SetWindowPos(h, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                         DRAG.set(Some((start, win, true)));
                     }
                 }

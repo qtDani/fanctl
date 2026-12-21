@@ -5,6 +5,7 @@
 //! GPU temperatures can also sit on the taskbar as badges (taskbar.rs) and/or float on top
 //! of everything (overlay.rs); if the taskbar
 //! can't take them, the icon shows the temperature as digits instead.
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -17,9 +18,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::flyout::{closed_marker, tick_ms};
-use crate::overlay::{self, Overlay};
+use crate::overlay::{self, Content, Overlay};
 use crate::settings::Settings;
-use crate::taskbar::Badges;
+use crate::taskbar::{Badges, Card};
 use crate::{ipc, settings, sys, theme};
 
 const WHITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_white_32.rgba"));
@@ -150,30 +151,69 @@ fn tooltip(s: &Option<Snapshot>) -> String {
         return "Fanctl · service not running".into();
     }
     let mut parts = vec!["Fanctl".to_owned()];
-    if let Some(c) = sensor(s, "cpu.tctl") {
+    if let Some(c) = sensor(s, CPU) {
         parts.push(format!("CPU {}", theme::temp(c)));
     }
-    if let Some(g) = sensor(s, "gpu0.core") {
+    if let Some(g) = sensor(s, GPU) {
         parts.push(format!("GPU {}", theme::temp(g)));
     }
     parts.join(" · ")
 }
 
-/// The badges to show on the taskbar, left to right ("CPU  53°", "GPU  37°").
-fn badge_texts(shows: &str, s: &Option<Snapshot>) -> Vec<String> {
+const CPU: &str = "cpu.tctl";
+const GPU: &str = "gpu0.core";
+
+/// How often the service is asked for temperatures, and how many of those readings the
+/// overlay's graph holds: 5 minutes.
+const POLL: Duration = Duration::from_secs(2);
+const GRAPH_SLOTS: usize = 150;
+
+/// The latest readings, plus the last 5 minutes of each temperature for the graph (kept even
+/// while the graph is off, so turning it on shows a history at once).
+#[derive(Clone, Default)]
+struct Live {
+    snap: Option<Snapshot>,
+    cpu: VecDeque<f32>,
+    gpu: VecDeque<f32>,
+}
+
+impl Live {
+    fn record(&mut self, s: Option<Snapshot>) {
+        for (history, id) in [(&mut self.cpu, CPU), (&mut self.gpu, GPU)] {
+            if let Some(c) = sensor(&s, id) {
+                history.push_back(c);
+                if history.len() > GRAPH_SLOTS {
+                    history.pop_front();
+                }
+            }
+        }
+        self.snap = s;
+    }
+}
+
+/// The temperatures to show, left to right, as "CPU" + "53°" with their history.
+fn cards(shows: &str, live: &Live) -> Vec<Card> {
     let want: &[(&str, &str)] = match shows {
-        "cpu" => &[("CPU", "cpu.tctl")],
-        "gpu" => &[("GPU", "gpu0.core")],
-        "both" => &[("CPU", "cpu.tctl"), ("GPU", "gpu0.core")],
+        "cpu" => &[("CPU", CPU)],
+        "gpu" => &[("GPU", GPU)],
+        "both" => &[("CPU", CPU), ("GPU", GPU)],
         _ => &[],
     };
-    want.iter().filter_map(|(label, id)| sensor(s, id).map(|c| format!("{label}  {}", theme::temp(c)))).collect()
+    want.iter()
+        .filter_map(|&(label, id)| {
+            let c = sensor(&live.snap, id)?;
+            let history = if id == CPU { &live.cpu } else { &live.gpu };
+            Some(Card { label: label.into(), value: theme::temp(c), history: history.iter().copied().collect() })
+        })
+        .collect()
 }
 
 /// Puts the temperatures where the settings say: taskbar badges, the overlay, or both.
 /// Returns the digits for the tray icon when the taskbar was wanted but couldn't take them.
-fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, snap: &Option<Snapshot>, dark: bool) -> Option<String> {
-    let texts = badge_texts(&prefs.tray_shows, snap);
+fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, live: &Live, dark: bool) -> Option<String> {
+    let cards = cards(&prefs.tray_shows, live);
+    // The badges' text, e.g. "CPU  53°".
+    let texts: Vec<String> = cards.iter().map(|c| format!("{}  {}", c.label, c.value)).collect();
     let (bar, float) = match prefs.temps_as.as_str() {
         "overlay" => (false, true),
         "both" => (true, true),
@@ -181,15 +221,22 @@ fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, snap
     };
     let none: &[String] = &[];
     let on_taskbar = badges.update(if bar { &texts } else { none }, dark, prefs.rounded, &prefs.taskbar_on);
-    overlay.update(if float { &texts } else { none }, prefs.rounded, prefs.overlay_opacity, prefs.overlay_size);
-    if on_taskbar { None } else { icon_text(&prefs.tray_shows, snap) }
+    let content = if !float {
+        Content::Numbers(Vec::new())
+    } else if prefs.overlay_graph {
+        Content::Graphs(cards, GRAPH_SLOTS, theme::ACCENTS[prefs.accent.min(theme::ACCENTS.len() - 1)].0)
+    } else {
+        Content::Numbers(texts)
+    };
+    overlay.update(content, prefs.rounded, prefs.overlay_opacity, prefs.overlay_size);
+    if on_taskbar { None } else { icon_text(&prefs.tray_shows, &live.snap) }
 }
 
 /// Digits for the icon when the badges can't be shown: None = the fan icon.
 fn icon_text(shows: &str, s: &Option<Snapshot>) -> Option<String> {
     let id = match shows {
-        "cpu" | "both" => "cpu.tctl",
-        "gpu" => "gpu0.core",
+        "cpu" | "both" => CPU,
+        "gpu" => GPU,
         _ => return None,
     };
     sensor(s, id).map(|c| format!("{:.0}", theme::temp_val(c)))
@@ -250,23 +297,24 @@ pub fn run(apply_rgb: bool) {
 
     // The service is polled on its own thread: this thread owns the taskbar badges, which
     // share Explorer's input queue, so it must never wait on anything.
-    let latest: Arc<Mutex<Option<Snapshot>>> = Arc::new(Mutex::new(snapshot()));
+    let latest: Arc<Mutex<Live>> = Arc::default();
+    latest.lock().unwrap_or_else(|e| e.into_inner()).record(snapshot());
     {
         let latest = latest.clone();
         std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
+            std::thread::sleep(POLL);
             let s = snapshot();
-            *latest.lock().unwrap_or_else(|e| e.into_inner()) = s;
+            latest.lock().unwrap_or_else(|e| e.into_inner()).record(s);
         });
     }
     let current = || latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
-    let snap = current();
+    let live = current();
     let mut dark = theme::taskbar_is_dark();
     let mut badges = Badges::new();
     let mut overlay = Overlay::new();
-    let mut shown = show_temps(&mut badges, &mut overlay, &prefs, &snap, dark);
-    let mut tip = tooltip(&snap);
+    let mut shown = show_temps(&mut badges, &mut overlay, &prefs, &live, dark);
+    let mut tip = tooltip(&live.snap);
     let first = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
     let mut pin_listed = false;
     let sync_pin = |listed: &mut bool, prefs: &Settings| {
@@ -298,9 +346,9 @@ pub fn run(apply_rgb: bool) {
         if msg.message == WM_TIMER && msg.hwnd.is_null() {
             let prefs = settings::load();
             prefs.apply_prefs();
-            let snap = current();
+            let live = current();
             let now_dark = theme::taskbar_is_dark();
-            let text = show_temps(&mut badges, &mut overlay, &prefs, &snap, now_dark);
+            let text = show_temps(&mut badges, &mut overlay, &prefs, &live, now_dark);
             sync_pin(&mut pin_listed, &prefs);
             if now_dark != dark || text != shown {
                 dark = now_dark;
@@ -308,7 +356,7 @@ pub fn run(apply_rgb: bool) {
                 let icon = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
                 let _ = tray.set_icon(Some(icon));
             }
-            let now_tip = tooltip(&snap);
+            let now_tip = tooltip(&live.snap);
             if now_tip != tip {
                 tip = now_tip;
                 let _ = tray.set_tooltip(Some(&tip));

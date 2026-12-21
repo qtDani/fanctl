@@ -45,6 +45,8 @@ pub struct Settings {
     /// Where it is, and whether it's pinned, is in overlay.txt (see overlay.rs).
     pub overlay_opacity: u32,
     pub overlay_size: u32,
+    /// The overlay shows a small graph per temperature instead of just the numbers.
+    pub overlay_graph: bool,
     pub custom_themes: Vec<RgbTheme>,
 }
 
@@ -68,6 +70,7 @@ impl Default for Settings {
             temps_as: "taskbar".into(),
             overlay_opacity: 100,
             overlay_size: 100,
+            overlay_graph: false,
             custom_themes: Vec::new(),
         }
     }
@@ -119,6 +122,7 @@ pub fn load() -> Settings {
             "tempsAs" => { if ["taskbar", "overlay", "both"].contains(&value) { s.temps_as = value.into(); } true }
             "overlayOpacity" => value.parse::<u32>().map(|v| s.overlay_opacity = v.clamp(30, 100)).is_ok(),
             "overlaySize" => value.parse::<u32>().map(|v| s.overlay_size = v.clamp(100, 150)).is_ok(),
+            "overlayShows" => { s.overlay_graph = value == "graph"; true }
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();
                 match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {
@@ -152,7 +156,7 @@ pub fn save(s: &Settings) {
         if s.fahrenheit { "f" } else { "c" }, s.tray_shows
     );
     let (opacity, size) = (s.overlay_opacity.to_string(), s.overlay_size.to_string());
-    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size)] {
+    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size), ("overlayShows", if s.overlay_graph { "graph" } else { "numbers" })] {
         text += &format!("{k}={v}");
         text += CRLF;
     }
