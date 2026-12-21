@@ -10,6 +10,7 @@ mod hardware;
 mod log;
 mod pipe;
 mod svc;
+mod usage;
 
 use tokio::sync::mpsc;
 

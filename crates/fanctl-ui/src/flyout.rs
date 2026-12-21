@@ -230,7 +230,16 @@ pub fn run() {
     let (wa, scale) = sys::work_area_at_cursor();
     let margin = 12.0;
     let x = wa.right as f32 / scale - w - margin;
-    let y = wa.bottom as f32 / scale - h - margin;
+    let mut y = wa.bottom as f32 / scale - h - margin;
+    // Where it would cover the temperature overlay, it opens just above it instead (if there's
+    // room), so both stay visible.
+    if let Some(r) = crate::overlay::window_rect() {
+        let (left, top, right, bottom) = (r.left as f32 / scale, r.top as f32 / scale, r.right as f32 / scale, r.bottom as f32 / scale);
+        let above = top - margin - h;
+        if left < x + w && right > x && top < y + h && bottom > y && above >= wa.top as f32 / scale {
+            y = above;
+        }
+    }
     let config = egui_software_backend::SoftwareBackendAppConfiguration::new().viewport_builder(
         egui::ViewportBuilder::default()
             .with_title(sys::FLYOUT_TITLE)

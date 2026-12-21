@@ -33,6 +33,27 @@ pub enum Reply {
 pub struct Snapshot {
     pub sensors: Vec<SensorInfo>,
     pub fans: Vec<FanInfo>,
+    /// How busy the CPU, memory and graphics cards are (older services don't send it).
+    #[serde(default)]
+    pub usage: Usage,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// CPU load in percent, the number Task Manager shows (Windows' "% Processor Utility").
+    pub cpu: Option<f32>,
+    /// Memory in use and installed, in bytes.
+    pub ram: Option<(u64, u64)>,
+    /// Per NVIDIA card, in the same order as the `gpuG.*` ids.
+    pub gpus: Vec<GpuUsage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuUsage {
+    /// Load in percent, as nvidia-smi reports it.
+    pub load: Option<f32>,
+    /// Graphics memory in use and installed, in bytes.
+    pub vram: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

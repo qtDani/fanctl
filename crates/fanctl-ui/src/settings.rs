@@ -33,20 +33,24 @@ pub struct Settings {
     pub ui_scale: u32,
     /// Show temperatures in °F (curves are still stored in °C).
     pub fahrenheit: bool,
-    /// Temperatures on the taskbar: "icon" (none, just the fan icon), "cpu", "gpu" or "both".
+    /// Which temperatures the taskbar badges show: "cpu", "gpu" or "both".
     pub tray_shows: String,
     /// Which taskbars get the temperature badges: "main", "others", "all" or
     /// "pick:<monitor>|<monitor>…" (see monitors.rs).
     pub taskbar_on: String,
-    /// Where the temperatures go: "taskbar", "overlay" or "both".
+    /// Where the readings go: "off", "taskbar", "overlay" or "both".
     pub temps_as: String,
     /// The overlay's background opacity in percent (30-100, solid by default) and size in
     /// percent (100, 125, 150).
     /// Where it is, and whether it's pinned, is in overlay.txt (see overlay.rs).
     pub overlay_opacity: u32,
     pub overlay_size: u32,
-    /// The overlay shows a small graph per temperature instead of just the numbers.
+    /// The overlay shows a small graph per reading instead of just the numbers.
     pub overlay_graph: bool,
+    /// What the overlay shows, from READINGS.
+    pub overlay_readings: Vec<String>,
+    /// The overlay's badges or cards are stacked instead of side by side.
+    pub overlay_column: bool,
     pub custom_themes: Vec<RgbTheme>,
 }
 
@@ -65,12 +69,14 @@ impl Default for Settings {
             rgb_at_login: true,
             ui_scale: 100,
             fahrenheit: false,
-            tray_shows: "icon".into(),
+            tray_shows: "both".into(),
             taskbar_on: "main".into(),
-            temps_as: "taskbar".into(),
+            temps_as: "off".into(),
             overlay_opacity: 100,
             overlay_size: 100,
             overlay_graph: false,
+            overlay_readings: vec!["cpu.temp".into(), "gpu.temp".into()],
+            overlay_column: false,
             custom_themes: Vec::new(),
         }
     }
@@ -97,9 +103,14 @@ fn color(s: &str) -> Option<i32> {
     if s == "none" { Some(-1) } else { hex(s).map(|v| v as i32) }
 }
 
+/// Everything the overlay can show, in the order it shows them: CPU temperature and usage,
+/// GPU temperature and usage, memory and graphics memory.
+pub const READINGS: [&str; 6] = ["cpu.temp", "cpu.load", "gpu.temp", "gpu.load", "ram", "vram"];
+
 pub fn load() -> Settings {
     let mut s = Settings::default();
     let Ok(text) = std::fs::read_to_string(path()) else { return s };
+    let mut readings = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         let good = match key {
@@ -117,12 +128,15 @@ pub fn load() -> Settings {
             "cornerStyle" => { s.rounded = value != "square"; true }
             "uiScale" => value.parse::<u32>().map(|v| s.ui_scale = v.clamp(80, 150)).is_ok(),
             "tempUnit" => { s.fahrenheit = value == "f"; true }
+            // "icon" (up to 0.2.1) meant no temperatures anywhere.
             "trayShows" => { if ["icon", "cpu", "gpu", "both"].contains(&value) { s.tray_shows = value.into(); } true }
             "taskbarOn" => { if ["main", "others", "all"].contains(&value) || value.starts_with("pick:") { s.taskbar_on = value.into(); } true }
-            "tempsAs" => { if ["taskbar", "overlay", "both"].contains(&value) { s.temps_as = value.into(); } true }
+            "tempsAs" => { if ["off", "taskbar", "overlay", "both"].contains(&value) { s.temps_as = value.into(); } true }
             "overlayOpacity" => value.parse::<u32>().map(|v| s.overlay_opacity = v.clamp(30, 100)).is_ok(),
             "overlaySize" => value.parse::<u32>().map(|v| s.overlay_size = v.clamp(100, 150)).is_ok(),
             "overlayShows" => { s.overlay_graph = value == "graph"; true }
+            "overlayReadings" => { readings = Some(value.split(',').filter(|r| READINGS.contains(r)).map(str::to_owned).collect()); true }
+            "overlayLayout" => { s.overlay_column = value == "column"; true }
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();
                 match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {
@@ -139,6 +153,18 @@ pub fn load() -> Settings {
             log(&format!("Ignored bad setting: {line}"));
         }
     }
+    // Before 0.2.2 the overlay showed the taskbar's temperatures, and "icon" turned them off.
+    if s.tray_shows == "icon" || !text.contains("trayShows=") {
+        s.tray_shows = "both".into();
+        s.temps_as = "off".into();
+    } else if !text.contains("tempsAs=") {
+        s.temps_as = "taskbar".into();
+    }
+    s.overlay_readings = readings.unwrap_or_else(|| match s.tray_shows.as_str() {
+        "cpu" => vec!["cpu.temp".into()],
+        "gpu" => vec!["gpu.temp".into()],
+        _ => vec!["cpu.temp".into(), "gpu.temp".into()],
+    });
     s
 }
 
@@ -156,7 +182,7 @@ pub fn save(s: &Settings) {
         if s.fahrenheit { "f" } else { "c" }, s.tray_shows
     );
     let (opacity, size) = (s.overlay_opacity.to_string(), s.overlay_size.to_string());
-    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size), ("overlayShows", if s.overlay_graph { "graph" } else { "numbers" })] {
+    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size), ("overlayShows", if s.overlay_graph { "graph" } else { "numbers" }), ("overlayReadings", &s.overlay_readings.join(",")), ("overlayLayout", if s.overlay_column { "column" } else { "row" })] {
         text += &format!("{k}={v}");
         text += CRLF;
     }

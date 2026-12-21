@@ -5,7 +5,7 @@
 //! GPU temperatures can also sit on the taskbar as badges (taskbar.rs) and/or float on top
 //! of everything (overlay.rs); if the taskbar
 //! can't take them, the icon shows the temperature as digits instead.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::flyout::{closed_marker, tick_ms};
 use crate::overlay::{self, Content, Overlay};
 use crate::settings::Settings;
-use crate::taskbar::{Badges, Card};
+use crate::taskbar::{Badges, Card, Layout};
 use crate::{ipc, settings, sys, theme};
 
 const WHITE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tray_white_32.rgba"));
@@ -163,27 +163,59 @@ fn tooltip(s: &Option<Snapshot>) -> String {
 const CPU: &str = "cpu.tctl";
 const GPU: &str = "gpu0.core";
 
-/// How often the service is asked for temperatures, and how many of those readings the
-/// overlay's graph holds: 5 minutes.
+/// How often the service is asked for readings, and how many of them the overlay's graph
+/// holds: 5 minutes.
 const POLL: Duration = Duration::from_secs(2);
 const GRAPH_SLOTS: usize = 150;
 
-/// The latest readings, plus the last 5 minutes of each temperature for the graph (kept even
+/// One reading as shown: name, value text, the number the graph plots, and the graph's fixed
+/// range (None = follow the values, for temperatures).
+struct Reading {
+    label: &'static str,
+    value: String,
+    sample: f32,
+    range: Option<(f32, f32)>,
+}
+
+/// GB as Task Manager counts them (GiB).
+fn gb(bytes: u64) -> f32 {
+    bytes as f32 / (1u64 << 30) as f32
+}
+
+/// The reading `id` (see settings::READINGS) from a snapshot.
+fn reading(id: &str, s: &Option<Snapshot>) -> Option<Reading> {
+    let snap = s.as_ref()?;
+    let gpu = snap.usage.gpus.first();
+    let percent = |v: f32| (format!("{v:.0}%"), v, Some((0.0, 100.0)));
+    let memory = |(used, total): (u64, u64)| (format!("{:.1} GB", gb(used)), gb(used), Some((0.0, gb(total))));
+    let (label, (value, sample, range)) = match id {
+        "cpu.temp" => ("CPU", sensor(s, CPU).map(|c| (theme::temp(c), c, None))?),
+        "cpu.load" => ("CPU", percent(snap.usage.cpu?)),
+        "gpu.temp" => ("GPU", sensor(s, GPU).map(|c| (theme::temp(c), c, None))?),
+        "gpu.load" => ("GPU", percent(gpu?.load?)),
+        "ram" => ("RAM", memory(snap.usage.ram?)),
+        "vram" => ("VRAM", memory(gpu?.vram?)),
+        _ => return None,
+    };
+    Some(Reading { label, value, sample, range })
+}
+
+/// The latest snapshot, plus the last 5 minutes of every reading for the graph (kept even
 /// while the graph is off, so turning it on shows a history at once).
 #[derive(Clone, Default)]
 struct Live {
     snap: Option<Snapshot>,
-    cpu: VecDeque<f32>,
-    gpu: VecDeque<f32>,
+    history: BTreeMap<&'static str, VecDeque<f32>>,
 }
 
 impl Live {
     fn record(&mut self, s: Option<Snapshot>) {
-        for (history, id) in [(&mut self.cpu, CPU), (&mut self.gpu, GPU)] {
-            if let Some(c) = sensor(&s, id) {
-                history.push_back(c);
-                if history.len() > GRAPH_SLOTS {
-                    history.pop_front();
+        for id in settings::READINGS {
+            if let Some(r) = reading(id, &s) {
+                let h = self.history.entry(id).or_default();
+                h.push_back(r.sample);
+                if h.len() > GRAPH_SLOTS {
+                    h.pop_front();
                 }
             }
         }
@@ -191,54 +223,59 @@ impl Live {
     }
 }
 
-/// The temperatures to show, left to right, as "CPU" + "53°" with their history.
-fn cards(shows: &str, live: &Live) -> Vec<Card> {
-    let want: &[(&str, &str)] = match shows {
-        "cpu" => &[("CPU", CPU)],
-        "gpu" => &[("GPU", GPU)],
-        "both" => &[("CPU", CPU), ("GPU", GPU)],
-        _ => &[],
-    };
-    want.iter()
-        .filter_map(|&(label, id)| {
-            let c = sensor(&live.snap, id)?;
-            let history = if id == CPU { &live.cpu } else { &live.gpu };
-            Some(Card { label: label.into(), value: theme::temp(c), history: history.iter().copied().collect() })
+/// The chosen readings that have a value, in the usual order (CPU, GPU, memory).
+fn cards(ids: &[String], live: &Live) -> Vec<Card> {
+    settings::READINGS
+        .iter()
+        .filter(|id| ids.iter().any(|i| i == *id))
+        .filter_map(|id| {
+            let r = reading(id, &live.snap)?;
+            let history = live.history.get(id).map(|h| h.iter().copied().collect()).unwrap_or_default();
+            Some(Card { label: r.label.into(), value: r.value, history, range: r.range })
         })
         .collect()
 }
 
-/// Puts the temperatures where the settings say: taskbar badges, the overlay, or both.
-/// Returns the digits for the tray icon when the taskbar was wanted but couldn't take them.
+/// Badge text, e.g. "CPU  53°".
+fn badge(c: &Card) -> String {
+    format!("{}  {}", c.label, c.value)
+}
+
+/// Puts the readings where the settings say: temperature badges on the taskbar, the overlay,
+/// or both. Returns the digits for the tray icon when the taskbar was wanted but couldn't
+/// take them.
 fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, live: &Live, dark: bool) -> Option<String> {
-    let cards = cards(&prefs.tray_shows, live);
-    // The badges' text, e.g. "CPU  53°".
-    let texts: Vec<String> = cards.iter().map(|c| format!("{}  {}", c.label, c.value)).collect();
     let (bar, float) = match prefs.temps_as.as_str() {
+        "taskbar" => (true, false),
         "overlay" => (false, true),
         "both" => (true, true),
-        _ => (true, false),
+        _ => (false, false),
     };
-    let none: &[String] = &[];
-    let on_taskbar = badges.update(if bar { &texts } else { none }, dark, prefs.rounded, &prefs.taskbar_on);
-    let content = if !float {
-        Content::Numbers(Vec::new())
-    } else if prefs.overlay_graph {
-        Content::Graphs(cards, GRAPH_SLOTS, theme::ACCENTS[prefs.accent.min(theme::ACCENTS.len() - 1)].0)
+    let texts: Vec<String> = if bar { cards(&taskbar_readings(&prefs.tray_shows), live).iter().map(badge).collect() } else { Vec::new() };
+    let on_taskbar = badges.update(&texts, dark, prefs.rounded, &prefs.taskbar_on);
+    let shown = if float { cards(&prefs.overlay_readings, live) } else { Vec::new() };
+    let content = if prefs.overlay_graph {
+        Content::Graphs(shown, GRAPH_SLOTS, theme::ACCENTS[prefs.accent.min(theme::ACCENTS.len() - 1)].0)
     } else {
-        Content::Numbers(texts)
+        Content::Numbers(shown.iter().map(badge).collect())
     };
-    overlay.update(content, prefs.rounded, prefs.overlay_opacity, prefs.overlay_size);
+    let layout = if prefs.overlay_column { Layout::Column } else { Layout::Row };
+    overlay.update(content, layout, prefs.rounded, prefs.overlay_opacity, prefs.overlay_size);
     if on_taskbar { None } else { icon_text(&prefs.tray_shows, &live.snap) }
 }
 
-/// Digits for the icon when the badges can't be shown: None = the fan icon.
+/// The taskbar badges' readings: "cpu", "gpu" or "both" temperatures.
+fn taskbar_readings(shows: &str) -> Vec<String> {
+    match shows {
+        "cpu" => vec!["cpu.temp".into()],
+        "gpu" => vec!["gpu.temp".into()],
+        _ => vec!["cpu.temp".into(), "gpu.temp".into()],
+    }
+}
+
+/// Digits for the icon when the badges can't be shown.
 fn icon_text(shows: &str, s: &Option<Snapshot>) -> Option<String> {
-    let id = match shows {
-        "cpu" | "both" => CPU,
-        "gpu" => GPU,
-        _ => return None,
-    };
+    let id = if shows == "gpu" { GPU } else { CPU };
     sensor(s, id).map(|c| format!("{:.0}", theme::temp_val(c)))
 }
 
@@ -318,7 +355,7 @@ pub fn run(apply_rgb: bool) {
     let first = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
     let mut pin_listed = false;
     let sync_pin = |listed: &mut bool, prefs: &Settings| {
-        let want = prefs.tray_shows != "icon" && prefs.temps_as != "taskbar";
+        let want = matches!(prefs.temps_as.as_str(), "overlay" | "both");
         if want != *listed {
             let _ = if want { menu.insert(&pin, 3) } else { menu.remove(&pin) };
             *listed = want;

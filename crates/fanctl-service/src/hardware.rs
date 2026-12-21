@@ -4,13 +4,14 @@
 //! Fan ids:    `mb.fanN` (motherboard output N), `gpuG.fanF`.
 
 use fanctl_core::controller::{Command, Readings};
-use fanctl_core::ipc::{FanInfo, SensorInfo, Snapshot};
+use fanctl_core::ipc::{FanInfo, GpuUsage, SensorInfo, Snapshot};
 use fanctl_hw::amd::ZenTemps;
 use fanctl_hw::board::Mainboard;
 use fanctl_hw::gpu::Gpus;
 use fanctl_hw::pawnio::PawnIo;
 
 use crate::log;
+use crate::usage::{self, CpuLoad};
 
 enum FanRef {
     Board(usize),
@@ -32,6 +33,7 @@ pub struct Hardware {
     gpus: Option<Gpus>,
     gpu_min: Vec<u32>,
     fan_ids: Vec<String>,
+    cpu_load: Option<CpuLoad>,
 }
 
 impl Hardware {
@@ -64,7 +66,7 @@ impl Hardware {
             gpu_min.len(),
             fan_ids
         );
-        Self { board, cpu, gpus, gpu_min, fan_ids }
+        Self { board, cpu, gpus, gpu_min, fan_ids, cpu_load: CpuLoad::open() }
     }
 
     pub fn has_fan(&self, id: &str) -> bool {
@@ -75,6 +77,9 @@ impl Hardware {
     pub fn sample(&mut self) -> (Readings, Snapshot) {
         let mut readings = Readings::new();
         let mut snap = Snapshot::default();
+        snap.usage.cpu = self.cpu_load.as_mut().and_then(CpuLoad::read);
+        snap.usage.ram = usage::ram();
+        let mut gpu_usage = Vec::new();
         let mut sensor = |id: String, label: String, v: Option<f32>| {
             if let Some(v) = v {
                 readings.insert(id.clone(), v);
@@ -114,7 +119,9 @@ impl Hardware {
 
         if let Some(g) = &self.gpus {
             for gi in 0..self.gpu_min.len() as u32 {
-                if let Ok(r) = g.read(gi) {
+                let r = g.read(gi);
+                gpu_usage.push(r.as_ref().map_or_else(|_| GpuUsage::default(), |r| GpuUsage { load: r.load.map(|l| l as f32), vram: r.vram }));
+                if let Ok(r) = r {
                     sensor(format!("gpu{gi}.core"), "GPU".into(), r.temp_c);
                     for (fi, f) in r.fans.iter().enumerate() {
                         fans.push(FanInfo {
@@ -129,6 +136,7 @@ impl Hardware {
             }
         }
         snap.fans = fans;
+        snap.usage.gpus = gpu_usage;
         (readings, snap)
     }
 

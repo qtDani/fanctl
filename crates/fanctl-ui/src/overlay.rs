@@ -3,8 +3,8 @@
 //! top of everything, games included when they run borderless or windowed (exclusive fullscreen
 //! hides it). Drag it anywhere on any screen; click it for the quick panel; right-click it to
 //! pin it (it can't be dragged then) or unpin it. The tray menu and Settings can too. It never
-//! goes past the edge of a screen. It shows the badges' numbers, or a small graph per
-//! temperature.
+//! goes past the edge of a screen. It shows the chosen readings (temperatures, usage, memory)
+//! as badges or as small graphs, in a row or a column.
 //!
 //! Where it is lives in %APPDATA%\fanctl\overlay.txt, so it comes back there after a restart:
 //! a line "x,y" once it has been dragged (none = the top-left of the main screen) and a line
@@ -18,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::sys::wide;
-use crate::taskbar::{present, render, render_graphs, Card, Style};
+use crate::taskbar::{present, render, render_graphs, Card, Layout, Style};
 
 const CLASS: &str = "fanctl.overlay";
 
@@ -70,6 +70,19 @@ pub fn set_pinned(on: bool) {
     write_place(&p);
 }
 
+/// Where the overlay is on screen right now, if it's showing (asked from other processes,
+/// e.g. the quick panel, which opens above it rather than on top of it).
+pub fn window_rect() -> Option<RECT> {
+    unsafe {
+        let h = FindWindowW(wide(CLASS).as_ptr(), wide("Fanctl overlay").as_ptr());
+        if h.is_null() || IsWindowVisible(h) == 0 {
+            return None;
+        }
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        (GetWindowRect(h, &mut r) != 0).then_some(r)
+    }
+}
+
 /// Back to the top-left of the main screen (pinned or not stays as it was).
 pub fn reset_position() {
     let mut p = read_place();
@@ -88,10 +101,10 @@ thread_local! {
 /// What the overlay shows.
 #[derive(Clone, PartialEq)]
 pub enum Content {
-    /// The badges, as on the taskbar ("CPU  53°").
+    /// Badges like the taskbar's ("CPU  53°", "RAM  12.3 GB").
     Numbers(Vec<String>),
-    /// A card with a graph per temperature: the cards, how many samples the graph's width
-    /// holds, and the line color.
+    /// A card with a graph per reading: the cards, how many samples the graph's width holds,
+    /// and the line color.
     Graphs(Vec<Card>, usize, u32),
 }
 
@@ -107,6 +120,7 @@ impl Content {
 #[derive(Clone, PartialEq)]
 struct Look {
     content: Content,
+    layout: Layout,
     rounded: bool,
     opacity: u32,
     size: u32,
@@ -124,7 +138,7 @@ impl Overlay {
     }
 
     /// Shows `content` (nothing = hidden) with the background `opacity` and `size` (both percent).
-    pub fn update(&mut self, content: Content, rounded: bool, opacity: u32, size: u32) {
+    pub fn update(&mut self, content: Content, layout: Layout, rounded: bool, opacity: u32, size: u32) {
         if content.is_empty() {
             self.destroy();
             return;
@@ -143,14 +157,14 @@ impl Overlay {
                 return;
             }
             let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd).max(96);
-            let look = Look { content, rounded, opacity, size, dpi };
+            let look = Look { content, layout, rounded, opacity, size, dpi };
             let (w, h) = match &self.drawn {
                 Some((l, w, h)) if *l == look => (*w, *h),
                 _ => {
                     let scale = dpi as f32 / 96.0 * size as f32 / 100.0;
                     let drawn = match &look.content {
-                        Content::Numbers(texts) => render(texts, Style::Overlay(opacity), rounded, scale),
-                        Content::Graphs(cards, slots, accent) => render_graphs(cards, *slots, opacity, *accent, rounded, scale),
+                        Content::Numbers(texts) => render(texts, Style::Overlay(opacity), rounded, scale, layout),
+                        Content::Graphs(cards, slots, accent) => render_graphs(cards, *slots, opacity, *accent, rounded, scale, layout),
                     };
                     let Some((w, h, pixels)) = drawn else { return };
                     if !present(self.hwnd, w, h, &pixels) {

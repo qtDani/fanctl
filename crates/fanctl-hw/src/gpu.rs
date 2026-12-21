@@ -35,6 +35,10 @@ pub struct GpuReading {
     pub fans: Vec<GpuFan>,
     /// Driver-enforced manual range in percent, e.g. (30, 100).
     pub min_max: Option<(u32, u32)>,
+    /// Load in percent over the driver's last sample period.
+    pub load: Option<u32>,
+    /// Graphics memory in use (without the driver's reserved part) and installed, in bytes.
+    pub vram: Option<(u64, u64)>,
 }
 
 pub struct Gpus {
@@ -75,6 +79,8 @@ impl Gpus {
             temp_c: d.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32),
             fans: (0..n).map(|i| GpuFan { percent: d.fan_speed(i).ok(), rpm: d.fan_speed_rpm(i).ok() }).collect(),
             min_max: d.min_max_fan_speed().ok(),
+            load: d.utilization_rates().ok().map(|u| u.gpu),
+            vram: d.memory_info().ok().map(|m| (m.used, m.total)),
         })
     }
 

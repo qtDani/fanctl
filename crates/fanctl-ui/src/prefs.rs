@@ -13,7 +13,7 @@ use crate::wizard::Wizard;
 use crate::monitors::{self, Monitor};
 use crate::{settings, sys};
 
-const SECTIONS: [&str; 6] = ["General", "Appearance", "Fan control", "Backup", "Service", "About"];
+const SECTIONS: [&str; 7] = ["General", "Appearance", "Fan control", "Hardware", "Backup", "Service", "About"];
 
 impl App {
     pub(crate) fn settings_tab(&mut self, ui: &mut Ui, live: &Result<Snapshot, IpcError>) {
@@ -54,8 +54,9 @@ impl App {
                         0 => self.general(ui),
                         1 => self.appearance(ui),
                         2 => self.fan_control(ui, live),
-                        3 => self.backup(ui, live),
-                        4 => self.service_section(ui, live),
+                        3 => self.hardware(ui, live),
+                        4 => self.backup(ui, live),
+                        5 => self.service_section(ui, live),
                         _ => self.about(ui, live),
                     }
                 });
@@ -93,65 +94,100 @@ impl App {
         theme::muted(ui, &th, "Fan curves always run, even without the tray icon: the service applies them.");
 
         gap(ui);
-        title(ui, &th, "Temperatures", "CPU and GPU temperatures as small badges, like the ones at the top of this window.");
-        let opts = ["icon", "cpu", "gpu", "both"];
-        let mut i = opts.iter().position(|o| *o == s.tray_shows).unwrap_or(0);
-        if theme::segmented(ui, &th, 400.0, &["Off", "CPU", "GPU", "CPU + GPU"], &mut i) {
-            s.tray_shows = opts[i].into();
+        title(ui, &th, "Temperatures and usage", "Small badges like the ones at the top of this window: temperatures on the taskbar, and any reading in an overlay on top of everything.");
+        let ways = ["off", "taskbar", "overlay", "both"];
+        let mut i = ways.iter().position(|o| *o == s.temps_as).unwrap_or(0);
+        if theme::segmented(ui, &th, 400.0, &["Off", "Taskbar", "Overlay", "Both"], &mut i) {
+            s.temps_as = ways[i].into();
             settings::save(s);
         }
-        if s.tray_shows != "icon" {
-            let ways = ["taskbar", "overlay", "both"];
-            let mut i = ways.iter().position(|o| *o == s.temps_as).unwrap_or(0);
-            if theme::segmented(ui, &th, 400.0, &["On the taskbar", "Overlay", "Both"], &mut i) {
-                s.temps_as = ways[i].into();
+        if matches!(s.temps_as.as_str(), "taskbar" | "both") {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Taskbar").font(theme::semibold(13.5)));
+            let opts = ["cpu", "gpu", "both"];
+            let mut i = opts.iter().position(|o| *o == s.tray_shows).unwrap_or(2);
+            if theme::segmented(ui, &th, 300.0, &["CPU", "GPU", "CPU + GPU"], &mut i) {
+                s.tray_shows = opts[i].into();
                 settings::save(s);
             }
-            if s.temps_as != "overlay" && !mons.is_empty() {
-                ui.add_space(4.0);
-                ui.label(RichText::new("Taskbar").font(theme::semibold(13.5)));
+            if !mons.is_empty() {
+                ui.add_space(6.0);
                 if let Some(on) = monitor_picker(ui, &th, &mons, &s.taskbar_on) {
                     s.taskbar_on = on;
                     settings::save(s);
                 }
                 theme::muted(ui, &th, "Click a monitor to show or hide them on its taskbar. On other monitors they sit next to the clock, so they stay visible while a game is fullscreen on the main one.");
             }
-            if s.temps_as != "taskbar" {
-                ui.add_space(4.0);
-                ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
-                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart, and never goes past the edge of a screen.");
-                ui.add_space(4.0);
-                ui.label(RichText::new("Show").small().color(th.muted));
-                let mut i = usize::from(s.overlay_graph);
-                if theme::segmented(ui, &th, 300.0, &["Numbers", "Graph"], &mut i) {
-                    s.overlay_graph = i == 1;
-                    settings::save(s);
+        }
+        if matches!(s.temps_as.as_str(), "overlay" | "both") {
+            ui.add_space(4.0);
+            ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
+            theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart, and never goes past the edge of a screen.");
+            ui.add_space(4.0);
+            ui.label(RichText::new("Readings").small().color(th.muted));
+            let names = [("cpu.temp", "CPU temperature"), ("cpu.load", "CPU usage"), ("gpu.temp", "GPU temperature"), ("gpu.load", "GPU usage"), ("ram", "RAM"), ("vram", "VRAM")];
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in names {
+                    let on = s.overlay_readings.iter().any(|r| r == id);
+                    if theme::chip(ui, &th, name, on).clicked() {
+                        if on {
+                            s.overlay_readings.retain(|r| r != id);
+                        } else {
+                            s.overlay_readings.push(id.into());
+                        }
+                        changed = true;
+                    }
                 }
-                if s.overlay_graph {
-                    theme::muted(ui, &th, "Each temperature with a line of the last 5 minutes underneath, in your accent color.");
-                }
-                let mut pinned = crate::overlay::pinned();
-                if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
-                    crate::overlay::set_pinned(pinned);
-                }
-                let mut opacity = s.overlay_opacity as f32;
-                let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% (the default) is solid.");
-                s.overlay_opacity = opacity.round() as u32;
-                if done {
-                    settings::save(s);
-                }
-                ui.add_space(6.0);
-                ui.label(RichText::new("Size").small().color(th.muted));
-                let sizes = [100, 125, 150];
-                let mut i = sizes.iter().position(|v| *v == s.overlay_size).unwrap_or(0);
-                if theme::segmented(ui, &th, 300.0, &["Small", "Medium", "Large"], &mut i) {
-                    s.overlay_size = sizes[i];
-                    settings::save(s);
-                }
-                ui.add_space(6.0);
-                if ui.button("Reset position").on_hover_text("Back to the top-left corner of the main screen").clicked() {
-                    crate::overlay::reset_position();
-                }
+            });
+            if changed {
+                settings::save(s);
+            }
+            if s.overlay_readings.is_empty() {
+                theme::muted(ui, &th, "Pick at least one reading to see the overlay.");
+            }
+            ui.add_space(6.0);
+            let (mut graph, mut column) = (usize::from(s.overlay_graph), usize::from(s.overlay_column));
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Show").small().color(th.muted));
+                    changed |= theme::segmented(ui, &th, 200.0, &["Numbers", "Graph"], &mut graph);
+                });
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Layout").small().color(th.muted));
+                    changed |= theme::segmented(ui, &th, 200.0, &["Row", "Column"], &mut column);
+                });
+            });
+            if changed {
+                (s.overlay_graph, s.overlay_column) = (graph == 1, column == 1);
+                settings::save(s);
+            }
+            if s.overlay_graph {
+                theme::muted(ui, &th, "Each reading with a line of the last 5 minutes underneath, in your accent color. Usage and memory use a fixed scale (0-100%, 0 to all of it); temperatures zoom to their recent range.");
+            }
+            let mut pinned = crate::overlay::pinned();
+            if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
+                crate::overlay::set_pinned(pinned);
+            }
+            let mut opacity = s.overlay_opacity as f32;
+            let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% (the default) is solid.");
+            s.overlay_opacity = opacity.round() as u32;
+            if done {
+                settings::save(s);
+            }
+            ui.add_space(6.0);
+            ui.label(RichText::new("Size").small().color(th.muted));
+            let sizes = [100, 125, 150];
+            let mut i = sizes.iter().position(|v| *v == s.overlay_size).unwrap_or(0);
+            if theme::segmented(ui, &th, 300.0, &["Small", "Medium", "Large"], &mut i) {
+                s.overlay_size = sizes[i];
+                settings::save(s);
+            }
+            ui.add_space(6.0);
+            if ui.button("Reset position").on_hover_text("Back to the top-left corner of the main screen").clicked() {
+                crate::overlay::reset_position();
             }
         }
         theme::muted(ui, &th, "Needs the tray icon (Start with Windows). Changes show within a second.");
@@ -442,6 +478,99 @@ impl App {
     }
 
     // ---------------------------------------------------------------- about
+    // ---------------------------------------------------------------- hardware
+    /// What Fanctl found on this PC, and what it works with (for buying new parts).
+    fn hardware(&mut self, ui: &mut Ui, live: &Result<Snapshot, IpcError>) {
+        let th = self.th;
+        self.home.rgb.ensure_detect();
+        let (board_rgb, gpu_rgb) = self.home.rgb.found();
+        let snap = live.as_ref().ok();
+        title(ui, &th, "On this PC", "What Fanctl found and controls right now.");
+        let board_fans = snap.map(|s| s.fans.iter().filter(|f| f.id.starts_with("mb.")).count());
+        let has = |id: &str| snap.map(|s| s.sensors.iter().any(|x| x.id == id && x.celsius.is_some()));
+        let rows: [(&str, Option<bool>, String, &str); 5] = [
+            (
+                "Motherboard fans",
+                board_fans.map(|n| n > 0),
+                format!("{} fan headers on the motherboard's ITE chip", board_fans.unwrap_or(0)),
+                "No supported fan chip: these fans follow the BIOS",
+            ),
+            ("CPU temperature", has("cpu.tctl"), "AMD Ryzen".into(), "Not available: fan curves can't follow the CPU"),
+            ("Graphics card", has("gpu0.core"), "NVIDIA: fans, temperature and usage".into(), "No NVIDIA card found"),
+            ("Motherboard lighting", board_rgb, "Gigabyte RGB controller: the ARGB and RGB headers".into(), "No supported controller"),
+            ("Graphics card lighting", gpu_rgb, "ASUS card's lighting chip".into(), "No supported card"),
+        ];
+        for (name, found, yes, no) in rows {
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(10.0, 18.0), Sense::hover());
+                let color = match found {
+                    Some(true) => th.good,
+                    Some(false) => th.muted,
+                    None => th.border,
+                };
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.label(RichText::new(name).color(th.text));
+                let detail = match (found, live.is_ok()) {
+                    (Some(true), _) => yes.as_str(),
+                    (Some(false), _) => no,
+                    (None, false) => "The service isn't running",
+                    (None, true) => "Checking…",
+                };
+                ui.label(RichText::new(detail).color(th.muted).small());
+            });
+        }
+
+        gap(ui);
+        title(ui, &th, "Buying new parts", "What Fanctl works with, so an upgrade keeps working.");
+        let section = |ui: &mut Ui, name: &str, works: &[&str], not: &[&str]| {
+            ui.add_space(4.0);
+            ui.label(RichText::new(name).font(theme::semibold(13.5)));
+            for line in works {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("✓").color(th.good));
+                    ui.add(egui::Label::new(RichText::new(*line).color(th.text).small()).wrap());
+                });
+            }
+            for line in not {
+                ui.horizontal_top(|ui| {
+                    ui.label(RichText::new("✗").color(th.bad));
+                    ui.add(egui::Label::new(RichText::new(*line).color(th.muted).small()).wrap());
+                });
+            }
+        };
+        section(
+            ui,
+            "Fans",
+            &[
+                "Any 3-pin or 4-pin fan plugged into a motherboard fan header (CPU_FAN, SYS_FAN, pump), also through splitters, daisy chains and hubs that take their speed from the motherboard. 4-pin (PWM) fans give the finest control.",
+                "AIO coolers whose pump and fans plug into motherboard headers.",
+            ],
+            &["Fans and AIOs run by their own USB controller and app, such as Lian Li L-Connect, Corsair iCUE and iCUE LINK, or NZXT CAM."],
+        );
+        section(
+            ui,
+            "Lighting",
+            &[
+                "Anything on the motherboard's lighting headers: 5V 3-pin addressable (ARGB) and 12V 4-pin RGB fans and strips, also through splitters and daisy chains. Needs a Gigabyte board with an ITE RGB controller (IT5711, IT8297 or IT5702).",
+                "ASUS NVIDIA graphics cards with the ENE lighting chip, such as ROG Astral, ROG Strix and TUF.",
+            ],
+            &["Lighting run by its own USB controller (Lian Li, Corsair, NZXT), RAM lighting, and other graphics card brands."],
+        );
+        section(
+            ui,
+            "Main parts",
+            &[
+                "Motherboard: Gigabyte boards with an ITE IT8696E fan chip (plus the IT87952E), such as recent AM5 B850 and X870 boards.",
+                "CPU: AMD Ryzen, Zen 2 and newer.",
+                "Graphics card: NVIDIA, for fans, temperature and usage.",
+            ],
+            &[
+                "ASUS, MSI and ASRock boards use Nuvoton fan chips, not supported yet: their fans stay on the BIOS curve (graphics card fans and temperatures still work).",
+                "Intel CPUs (no CPU temperature yet) and AMD Radeon or Intel Arc graphics cards.",
+            ],
+        );
+    }
+
     fn about(&mut self, ui: &mut Ui, live: &Result<Snapshot, IpcError>) {
         let th = self.th;
         ui.horizontal(|ui| {
