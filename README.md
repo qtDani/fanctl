@@ -8,7 +8,7 @@ Fan curves and RGB lighting for Windows, in a small native app.
 - **Researched presets:** Quiet, Balanced and Performance, with heavy smoothing for the temperature spikes of Ryzen X3D CPUs, and zero-RPM GPU fans at idle.
 - **Safe:** fan control runs in a Windows service. If the service stops, crashes or the PC goes to sleep, every fan goes back to the BIOS and graphics-driver curves.
 - **Lighting:** colours and themes for the motherboard ARGB headers and the graphics card, from [Duce](https://github.com/qtDani/Duce).
-- **Taskbar:** CPU and GPU temperatures can sit next to the tray icons as small badges. A quick panel gives one-click manual control.
+- **Taskbar and overlay:** CPU and GPU temperatures can sit next to the tray icons as small badges, on the taskbars you pick, and/or in an always-on-top overlay you can drag anywhere and pin. A quick panel gives one-click manual control.
 
 ## Download
 

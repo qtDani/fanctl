@@ -119,12 +119,28 @@ impl App {
             if s.temps_as != "taskbar" {
                 ui.add_space(4.0);
                 ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
-                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel.");
-                if theme::toggle_row(ui, &th, "Lock in place", "Clicks go through it to the window underneath. Unlock it to move it again.", &mut s.overlay_locked) {
+                theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin it. It comes back where you left it after a restart.");
+                let mut pinned = crate::overlay::pinned();
+                if theme::toggle_row(ui, &th, "Pin in place", "It can't be moved by accident, and clicks go through it. Unpin it here or from the tray icon's menu.", &mut pinned) {
+                    crate::overlay::set_pinned(pinned);
+                }
+                let mut opacity = s.overlay_opacity as f32;
+                let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% hides what's behind it.");
+                s.overlay_opacity = opacity.round() as u32;
+                if done {
                     settings::save(s);
                 }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Size").small().color(th.muted));
+                let sizes = [100, 125, 150];
+                let mut i = sizes.iter().position(|v| *v == s.overlay_size).unwrap_or(0);
+                if theme::segmented(ui, &th, 300.0, &["Small", "Medium", "Large"], &mut i) {
+                    s.overlay_size = sizes[i];
+                    settings::save(s);
+                }
+                ui.add_space(6.0);
                 if ui.button("Reset position").on_hover_text("Back to the top-left corner of the main screen").clicked() {
-                    let _ = std::fs::remove_file(crate::overlay::position_file());
+                    crate::overlay::reset_position();
                 }
             }
         }

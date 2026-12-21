@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fanctl_core::ipc::{Reply, Request, Snapshot};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PostQuitMessage, SetTimer, TranslateMessage, MSG, WM_TIMER,
 };
 
 use crate::flyout::{closed_marker, tick_ms};
-use crate::overlay::Overlay;
+use crate::overlay::{self, Overlay};
 use crate::settings::Settings;
 use crate::taskbar::Badges;
 use crate::{ipc, settings, sys, theme};
@@ -181,7 +181,7 @@ fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, snap
     };
     let none: &[String] = &[];
     let on_taskbar = badges.update(if bar { &texts } else { none }, dark, prefs.rounded, &prefs.taskbar_on);
-    overlay.update(if float { &texts } else { none }, prefs.rounded, prefs.overlay_locked);
+    overlay.update(if float { &texts } else { none }, prefs.rounded, prefs.overlay_opacity, prefs.overlay_size);
     if on_taskbar { None } else { icon_text(&prefs.tray_shows, snap) }
 }
 
@@ -216,10 +216,12 @@ pub fn run(apply_rgb: bool) {
     let prefs_item = MenuItem::new("Settings", true, None);
     let quit = MenuItem::new("Hide icon", true, None);
     let exit = MenuItem::new("Exit (fans back to BIOS)", true, None);
+    // Listed only while the overlay is on (see the timer below).
+    let pin = CheckMenuItem::new("Pin the overlay", true, false, None);
     let menu = Menu::new();
     let _ = menu.append_items(&[&open, &lighting, &prefs_item, &PredefinedMenuItem::separator(), &quit, &exit]);
-    let (open_id, lighting_id, prefs_id, quit_id, exit_id) =
-        (open.id().clone(), lighting.id().clone(), prefs_item.id().clone(), quit.id().clone(), exit.id().clone());
+    let (open_id, lighting_id, prefs_id, quit_id, exit_id, pin_id) =
+        (open.id().clone(), lighting.id().clone(), prefs_item.id().clone(), quit.id().clone(), exit.id().clone(), pin.id().clone());
 
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         if e.id == open_id {
@@ -231,6 +233,8 @@ pub fn run(apply_rgb: bool) {
         } else if e.id == quit_id {
             // Only the icon goes away; the service keeps controlling the fans.
             unsafe { PostQuitMessage(0) };
+        } else if e.id == pin_id {
+            overlay::set_pinned(!overlay::pinned());
         } else if e.id == exit_id {
             // Everything stops (after the loop, once the badges are gone); opening Fanctl
             // again turns it back on.
@@ -264,8 +268,20 @@ pub fn run(apply_rgb: bool) {
     let mut shown = show_temps(&mut badges, &mut overlay, &prefs, &snap, dark);
     let mut tip = tooltip(&snap);
     let first = shown.as_deref().and_then(|t| text_icon(t, dark)).unwrap_or_else(|| fan_icon(dark));
+    let mut pin_listed = false;
+    let sync_pin = |listed: &mut bool, prefs: &Settings| {
+        let want = prefs.tray_shows != "icon" && prefs.temps_as != "taskbar";
+        if want != *listed {
+            let _ = if want { menu.insert(&pin, 3) } else { menu.remove(&pin) };
+            *listed = want;
+        }
+        if want {
+            pin.set_checked(overlay::pinned());
+        }
+    };
+    sync_pin(&mut pin_listed, &prefs);
     let Ok(tray) = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(false)
         .with_tooltip(&tip)
         .with_icon(first)
@@ -285,6 +301,7 @@ pub fn run(apply_rgb: bool) {
             let snap = current();
             let now_dark = theme::taskbar_is_dark();
             let text = show_temps(&mut badges, &mut overlay, &prefs, &snap, now_dark);
+            sync_pin(&mut pin_listed, &prefs);
             if now_dark != dark || text != shown {
                 dark = now_dark;
                 shown = text;

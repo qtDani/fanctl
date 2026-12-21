@@ -40,8 +40,10 @@ pub struct Settings {
     pub taskbar_on: String,
     /// Where the temperatures go: "taskbar", "overlay" or "both".
     pub temps_as: String,
-    /// The overlay lets clicks through (it can't be dragged then).
-    pub overlay_locked: bool,
+    /// The overlay's background opacity in percent (30-100) and size in percent (100, 125, 150).
+    /// Where it is, and whether it's pinned, is in overlay.txt (see overlay.rs).
+    pub overlay_opacity: u32,
+    pub overlay_size: u32,
     pub custom_themes: Vec<RgbTheme>,
 }
 
@@ -63,7 +65,8 @@ impl Default for Settings {
             tray_shows: "icon".into(),
             taskbar_on: "main".into(),
             temps_as: "taskbar".into(),
-            overlay_locked: false,
+            overlay_opacity: 90,
+            overlay_size: 100,
             custom_themes: Vec::new(),
         }
     }
@@ -113,7 +116,8 @@ pub fn load() -> Settings {
             "trayShows" => { if ["icon", "cpu", "gpu", "both"].contains(&value) { s.tray_shows = value.into(); } true }
             "taskbarOn" => { if ["main", "others", "all"].contains(&value) || value.starts_with("pick:") { s.taskbar_on = value.into(); } true }
             "tempsAs" => { if ["taskbar", "overlay", "both"].contains(&value) { s.temps_as = value.into(); } true }
-            "overlayLocked" => { s.overlay_locked = value == "1"; true }
+            "overlayOpacity" => value.parse::<u32>().map(|v| s.overlay_opacity = v.clamp(30, 100)).is_ok(),
+            "overlaySize" => value.parse::<u32>().map(|v| s.overlay_size = v.clamp(100, 150)).is_ok(),
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();
                 match (parts.len() == 3, parts.get(1).and_then(|p| hex(p)), parts.get(2).and_then(|p| hex(p))) {
@@ -146,7 +150,8 @@ pub fn save(s: &Settings) {
         b(s.start_at_login), b(s.rgb_at_login), if s.rounded { "rounded" } else { "square" }, s.ui_scale,
         if s.fahrenheit { "f" } else { "c" }, s.tray_shows
     );
-    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayLocked", b(s.overlay_locked))] {
+    let (opacity, size) = (s.overlay_opacity.to_string(), s.overlay_size.to_string());
+    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size)] {
         text += &format!("{k}={v}");
         text += CRLF;
     }

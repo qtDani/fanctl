@@ -302,8 +302,10 @@ pub enum Style {
     /// On a light or dark taskbar: Windows 11 control colors, a faint fill and border.
     Light,
     Dark,
-    /// Floating over anything (games included): dark and nearly opaque, so it stays readable.
-    Overlay,
+    /// Floating over anything (games included): dark, with the background opacity (percent)
+    /// chosen in Settings, semibold digits and a dark outline around them so they stay
+    /// readable over any color.
+    Overlay(u32),
 }
 
 /// Draws the badges: 4 px or square corners, Segoe UI 13 px, like the main window's header.
@@ -311,19 +313,21 @@ pub enum Style {
 pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32) -> Option<(i32, i32, Vec<u8>)> {
     let px = |v: f32| (v * scale).round() as i32;
     let (pad, h, gap, radius) = (px(10.0), px(26.0), px(6.0), if rounded { 4.0 * scale } else { 0.0 });
+    let overlay = matches!(style, Style::Overlay(_));
     // (r, g, b, alpha) straight colors.
     let (fill, border, ink) = match style {
         Style::Dark => ((255.0, 255.0, 255.0, 0.07), (255.0, 255.0, 255.0, 0.14), (255.0, 255.0, 255.0, 1.0)),
         Style::Light => ((255.0, 255.0, 255.0, 0.70), (0.0, 0.0, 0.0, 0.13), (27.0, 27.0, 27.0, 1.0)),
-        Style::Overlay => ((32.0, 32.0, 32.0, 0.85), (255.0, 255.0, 255.0, 0.16), (255.0, 255.0, 255.0, 1.0)),
+        Style::Overlay(opacity) => ((32.0, 32.0, 32.0, opacity.min(100) as f32 / 100.0), (255.0, 255.0, 255.0, 0.24), (255.0, 255.0, 255.0, 1.0)),
     };
+    let weight = if overlay { FW_SEMIBOLD } else { FW_NORMAL };
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
         if dc.is_null() {
             return None;
         }
         let face = wide("Segoe UI");
-        let font = CreateFontW(-px(13.0), 0, 0, 0, FW_NORMAL as _, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (DEFAULT_PITCH | FF_DONTCARE) as _, face.as_ptr());
+        let font = CreateFontW(-px(13.0), 0, 0, 0, weight as _, 0, 0, 0, DEFAULT_CHARSET as _, OUT_DEFAULT_PRECIS as _, CLIP_DEFAULT_PRECIS as _, ANTIALIASED_QUALITY as _, (DEFAULT_PITCH | FF_DONTCARE) as _, face.as_ptr());
         let old_font = SelectObject(dc, font);
         let wtexts: Vec<Vec<u16>> = texts.iter().map(|t| t.encode_utf16().collect()).collect();
         let sizes: Vec<SIZE> = wtexts
@@ -367,6 +371,24 @@ pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32) 
 
         // Shapes and text, composited back to front in premultiplied alpha.
         let line = scale.round().max(1.0);
+        // The overlay's outline: the text grown by a line width, drawn dark under it.
+        let halo: Vec<f32> = if overlay {
+            let r = line as i32;
+            (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let mut m = 0.0f32;
+                    for yy in (y - r).max(0)..=(y + r).min(h - 1) {
+                        for xx in (x - r).max(0)..=(x + r).min(w - 1) {
+                            m = m.max(cover[(yy * w + xx) as usize]);
+                        }
+                    }
+                    m
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut out = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {
             for x in 0..w {
@@ -381,6 +403,9 @@ pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32) 
                 };
                 over(fill, inside);
                 over(border, inside - inner);
+                if overlay {
+                    over((0.0, 0.0, 0.0, 0.65), halo[(y * w + x) as usize] * inner);
+                }
                 over(ink, cover[(y * w + x) as usize] * inner);
                 let i = ((y * w + x) * 4) as usize;
                 out[i] = acc[2].round() as u8;
