@@ -5,9 +5,11 @@
 //!   fanctl-service uninstall  stop + remove the Windows service
 //!   fanctl-service service    entry point used by the Service Control Manager
 
+mod disks;
 mod engine;
 mod hardware;
 mod log;
+mod net;
 mod pipe;
 mod svc;
 mod usage;

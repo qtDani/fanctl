@@ -8,7 +8,8 @@ Fan curves and RGB lighting for Windows, in a small native app.
 - **Researched presets:** Quiet, Balanced and Performance, with heavy smoothing for the temperature spikes of Ryzen X3D CPUs, and zero-RPM GPU fans at idle.
 - **Safe:** fan control runs in a Windows service. If the service stops, crashes or the PC goes to sleep, every fan goes back to the BIOS and graphics-driver curves.
 - **Lighting:** colours and themes for the motherboard ARGB headers and the graphics card, from [Duce](https://github.com/qtDani/Duce).
-- **Taskbar and overlay:** CPU and GPU temperatures can sit next to the tray icons as small badges, on the taskbars you pick. An always-on-top overlay can also show CPU and GPU usage, RAM and VRAM, as numbers or 5-minute graphs, in a row or a column; drag it anywhere and pin it. A quick panel gives one-click manual control.
+- **Dashboard:** every part on one page: CPU, graphics card, memory, SSDs and hard drives, network, motherboard sensors and fans, each with the last 5 minutes as a graph. Temperatures are orange, usage is in your accent color.
+- **Taskbar and overlay:** CPU and GPU temperatures can sit next to the tray icons as small badges, on the taskbars you pick. An always-on-top overlay can show any of the dashboard's readings (usage, clocks, power, memory, disk, network, motherboard sensors, fan speeds), as numbers or 5-minute graphs, in a row or a column; drag it anywhere and pin it. A quick panel gives one-click manual control.
 
 ## Download
 
@@ -55,9 +56,12 @@ Pull requests that add more chips are welcome.
 
 - **CPU temperature:** the CPU's own thermal registers (AMD SMN), read through the signed PawnIO driver. The same registers LibreHardwareMonitor and HWiNFO read.
 - **Motherboard temperatures and fan speeds:** the ITE fan chip, through PawnIO, with LibreHardwareMonitor's register map.
-- **Graphics card temperature, fans, usage and VRAM:** NVIDIA's NVML, the driver's own API (the one nvidia-smi uses).
-- **CPU usage:** Windows' `% Processor Utility` counter, the number Task Manager shows.
-- **RAM:** Windows' memory status (installed minus available), as in Task Manager.
+- **CPU power:** the CPU's own energy counter (AMD RAPL), through PawnIO, as HWiNFO's "CPU Package Power".
+- **Graphics card temperature, fans, usage, clock, power and VRAM:** NVIDIA's NVML, the driver's own API (the one nvidia-smi uses).
+- **CPU usage and clock:** Windows' `% Processor Utility` and `% Processor Performance` counters, the numbers Task Manager shows as Utilization and Speed.
+- **RAM:** Windows' memory status (installed minus available), as in Task Manager. The module type, speed and size come from the BIOS's SMBIOS tables.
+- **SSDs and hard drives:** Windows' storage driver: the drive's own temperature sensor and, for NVMe drives, its SMART/Health log (wear, data written, hours); activity and speeds from the disk performance counters Task Manager uses; used space from the volumes.
+- **Network:** Windows' adapter counters (bytes in and out), summed over the wired and Wi-Fi adapters.
 
 ## Build
 

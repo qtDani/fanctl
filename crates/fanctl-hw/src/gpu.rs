@@ -1,4 +1,4 @@
-//! NVIDIA GPU temperature and fan control through NVML (nvml.dll, ships with the driver).
+//! NVIDIA GPU temperature, load and fan control through NVML (nvml.dll, ships with the driver).
 //!
 //! Setting fan speeds needs Administrator rights. Fans we touch are recorded
 //! in a marker file before the first write; on the next start, any fan still
@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use nvml_wrapper::Nvml;
-use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
+use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
 pub use nvml_wrapper::error::NvmlError;
 
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +39,10 @@ pub struct GpuReading {
     pub load: Option<u32>,
     /// Graphics memory in use (without the driver's reserved part) and installed, in bytes.
     pub vram: Option<(u64, u64)>,
+    /// Current graphics clock in MHz.
+    pub clock: Option<u32>,
+    /// Board power draw in watts (NVML reports milliwatts).
+    pub power: Option<f32>,
 }
 
 pub struct Gpus {
@@ -81,6 +85,8 @@ impl Gpus {
             min_max: d.min_max_fan_speed().ok(),
             load: d.utilization_rates().ok().map(|u| u.gpu),
             vram: d.memory_info().ok().map(|m| (m.used, m.total)),
+            clock: d.clock_info(Clock::Graphics).ok(),
+            power: d.power_usage().ok().map(|mw| mw as f32 / 1000.0),
         })
     }
 

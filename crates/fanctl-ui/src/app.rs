@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! The main window: "Fans & lighting" and "Settings", plus the setup wizard on first run.
+//! The main window: "Dashboard", "Fans & lighting" and "Settings", plus the setup wizard on
+//! first run.
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use egui::{pos2, vec2, Align2, FontId, Rect, Sense, StrokeKind, Ui};
 
+use crate::dashboard::Dashboard;
 use crate::home::{Home, Sel};
 use crate::ipc::{IpcError, Live};
 use crate::rgb::RgbTab;
@@ -17,7 +19,9 @@ pub struct App {
     pub(crate) th: Th,
     theme_checked: Instant,
     live: Live,
+    /// 0 Dashboard, 1 Fans & lighting, 2 Settings.
     pub(crate) tab: usize,
+    dash: Dashboard,
     pub(crate) home: Home,
     pub(crate) wizard: Option<Wizard>,
     wizard_checked: bool,
@@ -43,20 +47,25 @@ impl App {
         let th = theme::resolve(&s.theme_mode, s.accent);
         theme::apply_style(&ctx, &th);
         let arg = std::env::args().skip(1).find(|a| a.starts_with("--tab="));
-        let tab = if arg.as_deref() == Some("--tab=settings") { 1 } else { 0 };
         let lighting = arg.as_deref() == Some("--tab=rgb");
+        let tab = match arg.as_deref() {
+            Some("--tab=settings") | Some("--tab=overlay") => 2,
+            Some("--tab=fans") | Some("--tab=rgb") => 1,
+            _ => 0,
+        };
         Self {
             th,
             theme_checked: Instant::now(),
             live: Live::start(ctx.clone()),
             tab,
+            dash: Dashboard::new(),
             home: Home::new(RgbTab::new(s, th), lighting),
             wizard: None,
             wizard_checked: false,
             svc_job: None,
             svc_msg: None,
             confirm_remove: false,
-            prefs_section: 0,
+            prefs_section: usize::from(arg.as_deref() == Some("--tab=overlay")),
             confirm_preset: None,
             prefs_msg: None,
             tune: None,
@@ -118,7 +127,7 @@ impl App {
                         self.wizard = None;
                         self.home.fans.reload();
                         self.home.sel = Sel::Fan(0);
-                        self.tab = 0;
+                        self.tab = 1;
                     }
                 }
                 return;
@@ -126,7 +135,14 @@ impl App {
             self.top_bar(ui, &live);
             ui.add_space(10.0);
             match self.tab {
-                0 => self.home.ui(ui, &th, snap),
+                0 => {
+                    if let Some(s) = snap {
+                        self.home.fans.ensure_loaded(crate::fans::gpu_present(s));
+                    }
+                    let hist = self.live.history();
+                    self.dash.ui(ui, &th, snap, &hist, self.home.fans.cfg.as_ref());
+                }
+                1 => self.home.ui(ui, &th, snap),
                 _ => self.settings_tab(ui, &live),
             }
         });
@@ -160,10 +176,10 @@ impl App {
             p.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, "● service not running", FontId::proportional(12.5), th.bad);
         }
 
-        let tabs_w = 300.0;
+        let tabs_w = 390.0;
         let tabs = Rect::from_center_size(row.center(), vec2(tabs_w, 34.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
-            theme::segmented(ui, &th, tabs_w, &["Fans & lighting", "Settings"], &mut self.tab);
+            theme::segmented(ui, &th, tabs_w, &["Dashboard", "Fans & lighting", "Settings"], &mut self.tab);
         });
     }
 }
@@ -203,5 +219,49 @@ pub fn run() {
     );
     if let Err(e) = egui_software_backend::run_app_with_software_backend(config, App::new) {
         fanctl_rgb::log::log(&format!("Window ERROR: {e:?}"));
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    //! Settings → Overlay offscreen: `cargo test -p fanctl-ui settings_png -- --ignored`.
+    use super::*;
+    use crate::dashboard::preview::{render, snapshot};
+
+    #[test]
+    #[ignore]
+    fn settings_png() {
+        let (snap, _) = snapshot();
+        let dir = std::env::var("PREVIEW_DIR").unwrap_or_else(|_| ".".into());
+        let mut s = settings::Settings::default();
+        s.temps_as = "overlay".into();
+        s.overlay_graph = true;
+        s.overlay_readings = ["cpu.temp", "cpu.load", "gpu.temp", "gpu.load", "ram", "disk.temp", "fan:AIO radiator"].map(String::from).to_vec();
+        let mut app: Option<App> = None;
+        render(&format!("{dir}/settings_overlay.bmp"), 1008.0, 1100.0, true, |ui, th| {
+            let a = app.get_or_insert_with(|| {
+                let mut home = Home::new(RgbTab::new(s.clone(), *th), false);
+                home.fans.cfg = fanctl_core::config::Config::load(std::path::Path::new(r"C:\ProgramData\fanctl\config.toml")).ok();
+                App {
+                    th: *th,
+                    theme_checked: Instant::now(),
+                    live: Live::start(ui.ctx().clone()),
+                    tab: 2,
+                    dash: Dashboard::new(),
+                    home,
+                    wizard: None,
+                    wizard_checked: true,
+                    svc_job: None,
+                    svc_msg: None,
+                    confirm_remove: false,
+                    prefs_section: 1,
+                    confirm_preset: None,
+                    prefs_msg: None,
+                    tune: None,
+                    monitors: None,
+                }
+            });
+            a.settings_tab(ui, &Ok(snap.clone()));
+        });
     }
 }

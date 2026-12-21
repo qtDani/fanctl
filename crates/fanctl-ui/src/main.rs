@@ -13,6 +13,7 @@
 
 mod app;
 mod curve;
+mod dashboard;
 mod fans;
 mod home;
 mod flyout;
@@ -21,9 +22,11 @@ mod monitors;
 mod overlay;
 mod prefs;
 mod profiles;
+mod readings;
 mod rgb;
 mod settings;
 mod sys;
+mod sysinfo;
 mod taskbar;
 mod theme;
 mod tray;

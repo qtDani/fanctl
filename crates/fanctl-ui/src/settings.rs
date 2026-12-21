@@ -47,7 +47,7 @@ pub struct Settings {
     pub overlay_size: u32,
     /// The overlay shows a small graph per reading instead of just the numbers.
     pub overlay_graph: bool,
-    /// What the overlay shows, from READINGS.
+    /// What the overlay shows: ids from `readings::choices`.
     pub overlay_readings: Vec<String>,
     /// The overlay's badges or cards are stacked instead of side by side.
     pub overlay_column: bool,
@@ -103,10 +103,6 @@ fn color(s: &str) -> Option<i32> {
     if s == "none" { Some(-1) } else { hex(s).map(|v| v as i32) }
 }
 
-/// Everything the overlay can show, in the order it shows them: CPU temperature and usage,
-/// GPU temperature and usage, memory and graphics memory.
-pub const READINGS: [&str; 6] = ["cpu.temp", "cpu.load", "gpu.temp", "gpu.load", "ram", "vram"];
-
 pub fn load() -> Settings {
     let mut s = Settings::default();
     let Ok(text) = std::fs::read_to_string(path()) else { return s };
@@ -135,7 +131,7 @@ pub fn load() -> Settings {
             "overlayOpacity" => value.parse::<u32>().map(|v| s.overlay_opacity = v.clamp(30, 100)).is_ok(),
             "overlaySize" => value.parse::<u32>().map(|v| s.overlay_size = v.clamp(100, 150)).is_ok(),
             "overlayShows" => { s.overlay_graph = value == "graph"; true }
-            "overlayReadings" => { readings = Some(value.split(',').filter(|r| READINGS.contains(r)).map(str::to_owned).collect()); true }
+            "overlayReadings" => { readings = Some(value.split(',').filter(|r| crate::readings::valid_id(r)).map(str::to_owned).collect()); true }
             "overlayLayout" => { s.overlay_column = value == "column"; true }
             "rgbTheme" if s.custom_themes.len() < MAX_CUSTOM_THEMES => {
                 let parts: Vec<&str> = value.split('|').collect();

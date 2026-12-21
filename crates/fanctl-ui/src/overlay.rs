@@ -288,7 +288,7 @@ unsafe fn context_menu(h: HWND) {
             }
             RESET => reset_position(),
             SETTINGS => {
-                let _ = crate::sys::spawn_self(&["--tab=settings"]);
+                let _ = crate::sys::spawn_self(&["--tab=overlay"]);
             }
             _ => {}
         }

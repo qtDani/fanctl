@@ -5,12 +5,12 @@
 //! GPU temperatures can also sit on the taskbar as badges (taskbar.rs) and/or float on top
 //! of everything (overlay.rs); if the taskbar
 //! can't take them, the icon shows the temperature as digits instead.
-use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use fanctl_core::ipc::{Reply, Request, Snapshot};
+use fanctl_core::config::Config;
+use fanctl_core::ipc::{Reply, Request, Snapshot, HISTORY_LEN};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -20,6 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::flyout::{closed_marker, tick_ms};
 use crate::overlay::{self, Content, Overlay};
 use crate::settings::Settings;
+use crate::readings::{self, History};
 use crate::taskbar::{Badges, Card, Layout, Metric, TEMP_COLOR};
 use crate::{ipc, settings, sys, theme};
 
@@ -160,94 +161,50 @@ fn tooltip(s: &Option<Snapshot>) -> String {
     parts.join(" · ")
 }
 
-const CPU: &str = "cpu.tctl";
-const GPU: &str = "gpu0.core";
+const CPU: &str = readings::CPU_TEMP;
+const GPU: &str = readings::GPU_TEMP;
 
 /// How often the service is asked for readings, and how many of them the overlay's graph
 /// holds: 5 minutes.
 const POLL: Duration = Duration::from_secs(2);
-const GRAPH_SLOTS: usize = 150;
+const GRAPH_SLOTS: usize = HISTORY_LEN;
 
-/// One reading as shown: name, value text, the number the graph plots, and the graph's fixed
-/// range (None = follow the values, for temperatures).
-struct Reading {
-    label: &'static str,
-    value: String,
-    sample: f32,
-    range: Option<(f32, f32)>,
-}
-
-/// GB as Task Manager counts them (GiB).
-fn gb(bytes: u64) -> f32 {
-    bytes as f32 / (1u64 << 30) as f32
-}
-
-/// The reading `id` (see settings::READINGS) from a snapshot.
-fn reading(id: &str, s: &Option<Snapshot>) -> Option<Reading> {
-    let snap = s.as_ref()?;
-    let gpu = snap.usage.gpus.first();
-    let percent = |v: f32| (format!("{v:.0}%"), v, Some((0.0, 100.0)));
-    let memory = |(used, total): (u64, u64)| (format!("{:.1} GB", gb(used)), gb(used), Some((0.0, gb(total))));
-    let (label, (value, sample, range)) = match id {
-        "cpu.temp" => ("CPU", sensor(s, CPU).map(|c| (theme::temp(c), c, None))?),
-        "cpu.load" => ("CPU", percent(snap.usage.cpu?)),
-        "gpu.temp" => ("GPU", sensor(s, GPU).map(|c| (theme::temp(c), c, None))?),
-        "gpu.load" => ("GPU", percent(gpu?.load?)),
-        "ram" => ("RAM", memory(snap.usage.ram?)),
-        "vram" => ("VRAM", memory(gpu?.vram?)),
-        _ => return None,
-    };
-    Some(Reading { label, value, sample, range })
-}
-
-/// The latest snapshot, plus the last 5 minutes of every reading for the graph (kept even
-/// while the graph is off, so turning it on shows a history at once).
+/// The latest snapshot and fan setup, plus the last 5 minutes of every reading for the graph
+/// (kept even while the graph is off, so turning it on shows a history at once).
 #[derive(Clone, Default)]
 struct Live {
     snap: Option<Snapshot>,
-    history: BTreeMap<&'static str, VecDeque<f32>>,
+    cfg: Option<Config>,
+    history: History,
 }
 
 impl Live {
     fn record(&mut self, s: Option<Snapshot>) {
-        for id in settings::READINGS {
-            if let Some(r) = reading(id, &s) {
-                let h = self.history.entry(id).or_default();
-                h.push_back(r.sample);
-                if h.len() > GRAPH_SLOTS {
-                    h.pop_front();
-                }
-            }
+        if let Some(s) = &s {
+            self.history.record(s);
         }
         self.snap = s;
     }
 }
 
-/// The overlay's cards: CPU and GPU with their temperature (orange) and load (accent color)
-/// side by side, then RAM and VRAM. Only the chosen readings that have a value; histories
-/// only for graph mode.
+/// The overlay's cards: one per part, its chosen readings side by side (temperatures in
+/// orange, everything else in the accent color). Histories only for graph mode.
 fn overlay_cards(ids: &[String], live: &Live, accent: u32, graph: bool) -> Vec<Card> {
-    let parts: [(&'static str, &[&'static str]); 4] = [("CPU", &["cpu.temp", "cpu.load"]), ("GPU", &["gpu.temp", "gpu.load"]), ("RAM", &["ram"]), ("VRAM", &["vram"])];
-    parts
-        .iter()
-        .filter_map(|&(name, readings)| {
-            let metrics: Vec<Metric> = readings
-                .iter()
-                .copied()
-                .filter(|id| ids.iter().any(|i| i == id))
-                .filter_map(|id| {
-                    let r = reading(id, &live.snap)?;
-                    let temp = id.ends_with(".temp");
-                    Some(Metric {
-                        label: if temp { "Temp" } else if id.ends_with(".load") { "Load" } else { "Used" },
-                        value: r.value,
-                        history: if graph { live.history.get(&id).map(|h| h.iter().copied().collect()).unwrap_or_default() } else { Vec::new() },
-                        range: r.range,
-                        color: if temp { TEMP_COLOR } else { accent },
-                    })
+    let Some(snap) = &live.snap else { return Vec::new() };
+    readings::chosen(ids, snap, live.cfg.as_ref())
+        .into_iter()
+        .map(|(name, rs)| Card {
+            name,
+            metrics: rs
+                .into_iter()
+                .map(|r| Metric {
+                    history: if graph { live.history.get(&r.key) } else { Vec::new() },
+                    color: if r.temp { TEMP_COLOR } else { accent },
+                    label: r.label,
+                    value: r.value,
+                    scale: r.scale,
                 })
-                .collect();
-            (!metrics.is_empty()).then_some(Card { name, metrics })
+                .collect(),
         })
         .collect()
 }
@@ -264,7 +221,8 @@ fn show_temps(badges: &mut Badges, overlay: &mut Overlay, prefs: &Settings, live
     };
     // Taskbar badges: "CPU  53°".
     let texts: Vec<String> = if bar {
-        taskbar_readings(&prefs.tray_shows).iter().filter_map(|id| reading(id, &live.snap)).map(|r| format!("{}  {}", r.label, r.value)).collect()
+        let snap = live.snap.as_ref();
+        taskbar_readings(&prefs.tray_shows).iter().filter_map(|id| readings::reading(id, snap?, None)).map(|r| format!("{}  {}", r.part, r.value)).collect()
     } else {
         Vec::new()
     };
@@ -347,16 +305,35 @@ pub fn run(apply_rgb: bool) {
 
     // The service is polled on its own thread: this thread owns the taskbar badges, which
     // share Explorer's input queue, so it must never wait on anything.
+    // When the service (re)appears, its history and the fan setup are fetched too; the fan
+    // setup is refreshed now and then (its group names show on the overlay).
     let latest: Arc<Mutex<Live>> = Arc::default();
-    latest.lock().unwrap_or_else(|e| e.into_inner()).record(snapshot());
-    {
+    let poll = {
         let latest = latest.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(POLL);
+        let mut connected = false;
+        let mut cfg_at = 0u32;
+        move || {
             let s = snapshot();
-            latest.lock().unwrap_or_else(|e| e.into_inner()).record(s);
-        });
-    }
+            let fresh = (s.is_some() && !connected).then(History::fetch).flatten();
+            let cfg = (s.is_some() && (!connected || cfg_at % 15 == 0)).then(|| ipc::get_config().ok()).flatten();
+            cfg_at = cfg_at.wrapping_add(1);
+            connected = s.is_some();
+            let mut l = latest.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = fresh {
+                l.history = h;
+            }
+            if cfg.is_some() {
+                l.cfg = cfg;
+            }
+            l.record(s);
+        }
+    };
+    let mut poll = poll;
+    poll();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(POLL);
+        poll();
+    });
     let current = || latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     let live = current();
@@ -425,4 +402,38 @@ pub fn run(apply_rgb: bool) {
     }
     drop(tray);
     std::thread::sleep(Duration::from_millis(50));
+}
+
+#[cfg(test)]
+mod preview {
+    //! The overlay with every reading, offscreen: `cargo test -p fanctl-ui overlay_png -- --ignored`.
+    use super::*;
+    use crate::dashboard::preview::{snapshot, write_bmp};
+    use crate::taskbar::{render_cards, render_tags};
+
+    fn save(path: &str, img: Option<(i32, i32, Vec<u8>)>) {
+        let (w, h, bgra) = img.expect("rendered");
+        // Premultiplied BGRA over the window background, as it would show on a dark game.
+        let px: Vec<[u8; 4]> = bgra.chunks_exact(4).map(|p| {
+            let a = p[3] as f32 / 255.0;
+            let bg = 70.0 * (1.0 - a);
+            [(p[2] as f32 + bg) as u8, (p[1] as f32 + bg) as u8, (p[0] as f32 + bg) as u8, 255]
+        }).collect();
+        write_bmp(path, w as usize, h as usize, &px);
+    }
+
+    #[test]
+    #[ignore]
+    fn overlay_png() {
+        let (snap, history) = snapshot();
+        let cfg = Config::load(std::path::Path::new(r"C:\ProgramData\fanctl\config.toml")).ok();
+        let live = Live { snap: Some(snap.clone()), cfg: cfg.clone(), history };
+        let dir = std::env::var("PREVIEW_DIR").unwrap_or_else(|_| ".".into());
+        let all: Vec<String> = readings::choices(Some(&snap), cfg.as_ref()).into_iter().flat_map(|(_, v)| v.into_iter().map(|(id, _)| id)).collect();
+        let some: Vec<String> = ["cpu.temp", "cpu.load", "gpu.temp", "gpu.load", "ram", "disk.temp", "disk.active", "net.down", "net.up"].map(String::from).to_vec();
+        let accent = theme::ACCENTS[0].0;
+        save(&format!("{dir}/ov_all_column.bmp"), render_cards(&overlay_cards(&all, &live, accent, true), GRAPH_SLOTS, 100, true, 1.0, Layout::Column));
+        save(&format!("{dir}/ov_some_row.bmp"), render_cards(&overlay_cards(&some, &live, accent, true), GRAPH_SLOTS, 100, true, 1.0, Layout::Row));
+        save(&format!("{dir}/ov_tags.bmp"), render_tags(&overlay_cards(&all, &live, accent, false), 100, true, 1.0, Layout::Column));
+    }
 }

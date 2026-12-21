@@ -16,6 +16,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::monitors::{self, Monitor};
+use crate::readings::Scale;
 use crate::sys::wide;
 
 const CLASS: &str = "fanctl.taskbar";
@@ -311,26 +312,24 @@ pub enum Layout {
     Column,
 }
 
-/// The overlay's color for temperatures; load and memory use the accent color.
+/// The overlay's color for temperatures; everything else uses the accent color.
 pub const TEMP_COLOR: u32 = 0xF59E0B;
 
 /// One value on an overlay card, e.g. "Temp" 53° in orange.
 #[derive(Clone, PartialEq)]
 pub struct Metric {
-    /// "Temp", "Load" or "Used".
-    pub label: &'static str,
+    /// "Temp", "Load", "Clock", a fan group's name…
+    pub label: String,
     /// "53°", "23%", "12.3 GB".
     pub value: String,
-    /// The recent values (°C, %, GB), oldest first; the newest sits at the right edge.
-    /// Empty in numbers mode.
+    /// The recent values in the reading's raw unit, oldest first; the newest sits at the
+    /// right edge. Empty in numbers mode.
     pub history: Vec<f32>,
-    /// The graph's fixed bottom and top, e.g. 0–100 for load; None follows the values,
-    /// always at least 10 apart (temperatures).
-    pub range: Option<(f32, f32)>,
+    pub scale: Scale,
     pub color: u32,
 }
 
-/// One overlay card: a part (CPU, GPU, RAM, VRAM) with one or two values side by side.
+/// One overlay card: a part (CPU, GPU, RAM, SSD, Net, Board, Fans) with its values side by side.
 #[derive(Clone, PartialEq)]
 pub struct Card {
     pub name: &'static str,
@@ -510,7 +509,7 @@ pub(crate) fn render(texts: &[String], style: Style, rounded: bool, scale: f32, 
 }
 
 /// The overlay's numbers mode: one badge per card, the name dimmed and each value in its
-/// color ("CPU  53°  23%").
+/// color ("CPU  53°  23%"). Motherboard sensors and fans also name each value, dimmed.
 pub(crate) fn render_tags(cards: &[Card], opacity: u32, rounded: bool, scale: f32, layout: Layout) -> Option<(i32, i32, Vec<u8>)> {
     if cards.is_empty() {
         return None;
@@ -522,11 +521,16 @@ pub(crate) fn render_tags(cards: &[Card], opacity: u32, rounded: bool, scale: f3
     let pieces: Vec<Vec<(&str, (f32, f32, f32, f32))>> = cards
         .iter()
         .map(|c| {
-            let mut v = vec![(c.name, (255.0, 255.0, 255.0, 0.72))];
-            v.extend(c.metrics.iter().map(|m| {
+            let dim = (255.0, 255.0, 255.0, 0.72);
+            let named = matches!(c.name, "Board" | "Fans");
+            let mut v = vec![(c.name, dim)];
+            for m in &c.metrics {
                 let (r, g, b) = rgb(m.color);
-                (m.value.as_str(), (r, g, b, 1.0))
-            }));
+                if named {
+                    v.push((m.label.as_str(), (255.0, 255.0, 255.0, 0.55)));
+                }
+                v.push((m.value.as_str(), (r, g, b, 1.0)));
+            }
             v
         })
         .collect();
@@ -609,11 +613,16 @@ pub(crate) fn render_cards(cards: &[Card], slots: usize, opacity: u32, rounded: 
     let graph_y = big_y + big.size("53°").cy + px(4.0);
     let ch = graph_y + graph_h + px(9.0);
 
-    let widths: Vec<i32> = cards
+    // Each value's column: at least `half`, wider for a long label or value.
+    let cols: Vec<Vec<i32>> = cards
         .iter()
-        .map(|c| {
-            let n = c.metrics.len().max(1) as i32;
-            2 * pad + n * half + (n - 1) * split
+        .map(|c| c.metrics.iter().map(|m| half.max(labels.size(&m.label).cx + px(4.0)).max(big.size(&m.value).cx + px(6.0))).collect())
+        .collect();
+    let widths: Vec<i32> = cols
+        .iter()
+        .map(|cw| {
+            let n = cw.len().max(1) as i32;
+            2 * pad + cw.iter().sum::<i32>() + (n - 1) * split
         })
         .collect();
     let (boxes, w, h) = arrange(&widths, ch, gap, layout);
@@ -624,18 +633,20 @@ pub(crate) fn render_cards(cards: &[Card], slots: usize, opacity: u32, rounded: 
     let mut value_groups: Vec<(u32, Vec<(i32, i32, &str)>)> = Vec::new();
     let mut plots: Vec<Vec<Plot>> = Vec::new();
     let mut dividers: Vec<Vec<i32>> = Vec::new();
-    for (b, c) in boxes.iter().zip(cards) {
+    for ((b, c), (cw, natural)) in boxes.iter().zip(cards).zip(cols.iter().zip(&widths)) {
         name_items.push((b[0] + pad, b[1] + name_y, c.name));
         let n = c.metrics.len().max(1) as i32;
-        let hw = (b[2] - 2 * pad - (n - 1) * split) / n;
+        // Stacked cards share the widest width: the extra goes evenly to the columns.
+        let extra = (b[2] - natural) / n;
         let mut card_plots = Vec::new();
         let mut card_dividers = Vec::new();
+        let mut hx = b[0] + pad;
         for (j, m) in c.metrics.iter().enumerate() {
-            let hx = b[0] + pad + j as i32 * (hw + split);
+            let hw = cw[j] + extra;
             if j > 0 {
                 card_dividers.push(hx - split / 2 - 1);
             }
-            label_items.push((hx, b[1] + label_y, m.label));
+            label_items.push((hx, b[1] + label_y, m.label.as_str()));
             let item = (hx, b[1] + big_y, m.value.as_str());
             match value_groups.iter_mut().find(|g| g.0 == m.color) {
                 Some(g) => g.1.push(item),
@@ -647,9 +658,10 @@ pub(crate) fn render_cards(cards: &[Card], slots: usize, opacity: u32, rounded: 
                 cols: hw.max(2),
                 top,
                 bottom,
-                pts: graph_line(&m.history, m.range, slots, hw.max(2) as usize, top, bottom),
+                pts: graph_line(&m.history, m.scale, slots, hw.max(2) as usize, top, bottom),
                 color: rgb(m.color),
             });
+            hx += hw + split;
         }
         plots.push(card_plots);
         dividers.push(card_dividers);
@@ -714,21 +726,14 @@ pub(crate) fn render_cards(cards: &[Card], slots: usize, opacity: u32, rounded: 
 }
 
 /// The y of the line at each of `cols` columns between `top` and `bottom`. The newest sample
-/// is at the last column and the full width spans `slots` samples. With no fixed `range` the
-/// scale follows the samples, always spanning at least 10 so small wobbles stay small.
-fn graph_line(history: &[f32], range: Option<(f32, f32)>, slots: usize, cols: usize, top: f32, bottom: f32) -> Vec<Option<f32>> {
+/// is at the last column and the full width spans `slots` samples.
+fn graph_line(history: &[f32], scale: Scale, slots: usize, cols: usize, top: f32, bottom: f32) -> Vec<Option<f32>> {
     let n = history.len().min(slots);
     let samples = &history[history.len() - n..];
     if n < 2 {
         return vec![None; cols];
     }
-    let (lo, hi) = range.unwrap_or_else(|| {
-        let lo = samples.iter().copied().fold(f32::MAX, f32::min);
-        let hi = samples.iter().copied().fold(f32::MIN, f32::max);
-        let mid = (lo + hi) / 2.0;
-        let span = (hi - lo).max(10.0) * 1.15;
-        (mid - span / 2.0, mid + span / 2.0)
-    });
+    let (lo, hi) = scale.bounds(samples);
     let span = (hi - lo).max(1e-3);
     let first = (slots - n) as f32; // the slot of the oldest sample
     (0..cols)

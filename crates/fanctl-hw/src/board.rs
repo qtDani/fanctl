@@ -100,6 +100,11 @@ impl Mainboard {
         self.ite.channels()
     }
 
+    /// The ITE chip, e.g. 0x8696 for an IT8696E.
+    pub fn chip_id(&self) -> u16 {
+        self.ite.chip_id()
+    }
+
     /// Whether fanctl currently controls `ch` (it has a saved BIOS state).
     pub fn is_controlled(&self, ch: usize) -> bool {
         self.snapshot.channels.contains_key(&ch)

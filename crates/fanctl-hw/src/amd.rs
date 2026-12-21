@@ -1,9 +1,12 @@
-//! AMD Zen (family 17h–1Ah) CPU temperatures via SMN reads.
+//! AMD Zen (family 17h–1Ah) CPU temperatures via SMN reads, and package power via the
+//! RAPL energy counter (MSRs).
 //!
 //! Register addresses and decoding adapted from LibreHardwareMonitor
 //! (LibreHardwareMonitorLib/Hardware/Cpu/Amd17Cpu.cs, MPL-2.0).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadAffinityMask};
 
 use crate::modules;
 use crate::mutex::{self, NamedMutex};
@@ -14,6 +17,10 @@ const CCD1_TEMP_RAPHAEL: u64 = 0x0005_9B08;
 const TEMP_RANGE_SEL_MASK: u32 = 0x8_0000;
 const TEMP_TJ_SEL_MASK: u32 = 0x3_0000;
 const MAX_CCDS: u64 = 8;
+/// RAPL_PWR_UNIT: bits 12:8 are the energy status unit (ESU); one count is 1/2^ESU joules.
+const MSR_PWR_UNIT: u64 = 0xC001_0299;
+/// PKG_ENERGY_STAT: package energy in ESU counts, a 32-bit counter that wraps.
+const MSR_PKG_ENERGY_STAT: u64 = 0xC001_029B;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuId {
@@ -85,6 +92,57 @@ impl ZenTemps {
     }
 }
 
+/// CPU package power: the change of the RAPL package energy counter over the time between reads.
+pub struct ZenPower {
+    module: Module,
+    joules_per_count: f64,
+    last: Option<(u32, Instant)>,
+}
+
+impl ZenPower {
+    /// Fails if the module doesn't load (not a Zen CPU) or won't read the power MSRs.
+    pub fn open(io: &PawnIo) -> Result<Self, PawnIoError> {
+        let module = io.open_module(modules::AMD_FAMILY_17)?;
+        let unit = read_msr(&module, MSR_PWR_UNIT)?;
+        let joules_per_count = energy_unit(unit);
+        let mut this = Self { module, joules_per_count, last: None };
+        // Checks that the counter reads, and sets the starting point.
+        this.read()?;
+        Ok(this)
+    }
+
+    /// Average package power in watts since the previous call (`None` on the first call,
+    /// and for an implausible result, e.g. after a long gap in which the counter wrapped twice).
+    pub fn read(&mut self) -> Result<Option<f32>, PawnIoError> {
+        let energy = read_msr(&self.module, MSR_PKG_ENERGY_STAT)? as u32;
+        let now = Instant::now();
+        let Some((e0, t0)) = self.last.replace((energy, now)) else { return Ok(None) };
+        let dt = (now - t0).as_secs_f64();
+        if dt < 0.05 {
+            return Ok(None);
+        }
+        let watts = (energy.wrapping_sub(e0) as f64 * self.joules_per_count / dt) as f32;
+        Ok((watts < 1000.0).then_some(watts))
+    }
+}
+
+/// Joules per energy-counter count, from RAPL_PWR_UNIT.
+fn energy_unit(pwr_unit: u64) -> f64 {
+    1.0 / (1u64 << ((pwr_unit >> 8) & 0x1F)) as f64
+}
+
+/// Reads an MSR on logical CPU 0. The module reads MSRs on the CPU the calling thread runs on,
+/// so the thread is pinned there for the call and then gets its old affinity back.
+fn read_msr(module: &Module, msr: u64) -> Result<u64, PawnIoError> {
+    let thread = unsafe { GetCurrentThread() };
+    let old = unsafe { SetThreadAffinityMask(thread, 1) };
+    let out = module.execute("ioctl_read_msr", &[msr], 1);
+    if old != 0 {
+        unsafe { SetThreadAffinityMask(thread, old) };
+    }
+    out?.first().copied().ok_or_else(|| PawnIoError::Call { call: "ioctl_read_msr (no output)".into(), hr: 0 })
+}
+
 fn decode_tctl(raw: u32) -> f32 {
     let offset = (raw & TEMP_RANGE_SEL_MASK) != 0 || (raw & TEMP_TJ_SEL_MASK) == TEMP_TJ_SEL_MASK;
     let t = (raw >> 21) as f32 * 0.125;
@@ -107,6 +165,12 @@ mod tests {
         assert_eq!(decode_tctl(420 << 21), 52.5);
         // Range-select bit set: -49
         assert_eq!(decode_tctl((800 << 21) | TEMP_RANGE_SEL_MASK), 51.0);
+    }
+
+    #[test]
+    fn energy_units() {
+        // Zen's usual ESU of 16: 15.3 µJ per count.
+        assert_eq!(energy_unit(0x000A_1003), 1.0 / 65536.0);
     }
 
     #[test]

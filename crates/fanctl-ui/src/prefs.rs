@@ -8,12 +8,13 @@ use crate::app::App;
 use crate::fans::{gpu_present, normalize, set_tuning, shared_tuning, with_preset, Tuning};
 use crate::ipc::IpcError;
 use crate::profiles::PROFILES;
+use crate::readings;
 use crate::theme::{self, st, Th, ACCENTS, PALETTES};
 use crate::wizard::Wizard;
 use crate::monitors::{self, Monitor};
 use crate::{settings, sys};
 
-const SECTIONS: [&str; 7] = ["General", "Appearance", "Fan control", "Hardware", "Backup", "Service", "About"];
+const SECTIONS: [&str; 8] = ["General", "Overlay", "Appearance", "Fan control", "Hardware", "Backup", "Service", "About"];
 
 impl App {
     pub(crate) fn settings_tab(&mut self, ui: &mut Ui, live: &Result<Snapshot, IpcError>) {
@@ -52,11 +53,12 @@ impl App {
                     ui.add_space(4.0);
                     match self.prefs_section {
                         0 => self.general(ui),
-                        1 => self.appearance(ui),
-                        2 => self.fan_control(ui, live),
-                        3 => self.hardware(ui, live),
-                        4 => self.backup(ui, live),
-                        5 => self.service_section(ui, live),
+                        1 => self.overlay_section(ui, live),
+                        2 => self.appearance(ui),
+                        3 => self.fan_control(ui, live),
+                        4 => self.hardware(ui, live),
+                        5 => self.backup(ui, live),
+                        6 => self.service_section(ui, live),
                         _ => self.about(ui, live),
                     }
                 });
@@ -94,16 +96,13 @@ impl App {
         theme::muted(ui, &th, "Fan curves always run, even without the tray icon: the service applies them.");
 
         gap(ui);
-        title(ui, &th, "Temperatures and usage", "Small badges like the ones at the top of this window: temperatures on the taskbar, and any reading in an overlay on top of everything.");
-        let ways = ["off", "taskbar", "overlay", "both"];
-        let mut i = ways.iter().position(|o| *o == s.temps_as).unwrap_or(0);
-        if theme::segmented(ui, &th, 400.0, &["Off", "Taskbar", "Overlay", "Both"], &mut i) {
-            s.temps_as = ways[i].into();
+        title(ui, &th, "Taskbar temperatures", "Small badges like the ones at the top of this window, on the taskbar. For more readings, or on top of games, use the overlay (Settings → Overlay).");
+        let (mut bar, float) = shows(&s.temps_as);
+        if theme::toggle_row(ui, &th, "Show temperatures on the taskbar", "Needs the tray icon (Start with Windows)", &mut bar) {
+            s.temps_as = temps_as(bar, float).into();
             settings::save(s);
         }
-        if matches!(s.temps_as.as_str(), "taskbar" | "both") {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Taskbar").font(theme::semibold(13.5)));
+        if bar {
             let opts = ["cpu", "gpu", "both"];
             let mut i = opts.iter().position(|o| *o == s.tray_shows).unwrap_or(2);
             if theme::segmented(ui, &th, 300.0, &["CPU", "GPU", "CPU + GPU"], &mut i) {
@@ -119,78 +118,6 @@ impl App {
                 theme::muted(ui, &th, "Click a monitor to show or hide them on its taskbar. On other monitors they sit next to the clock, so they stay visible while a game is fullscreen on the main one.");
             }
         }
-        if matches!(s.temps_as.as_str(), "overlay" | "both") {
-            ui.add_space(4.0);
-            ui.label(RichText::new("Overlay").font(theme::semibold(13.5)));
-            theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart, and never goes past the edge of a screen.");
-            ui.add_space(4.0);
-            ui.label(RichText::new("Readings").small().color(th.muted));
-            let names = [("cpu.temp", "CPU temperature"), ("cpu.load", "CPU usage"), ("gpu.temp", "GPU temperature"), ("gpu.load", "GPU usage"), ("ram", "RAM"), ("vram", "VRAM")];
-            let mut changed = false;
-            ui.horizontal_wrapped(|ui| {
-                for (id, name) in names {
-                    let on = s.overlay_readings.iter().any(|r| r == id);
-                    if theme::chip(ui, &th, name, on).clicked() {
-                        if on {
-                            s.overlay_readings.retain(|r| r != id);
-                        } else {
-                            s.overlay_readings.push(id.into());
-                        }
-                        changed = true;
-                    }
-                }
-            });
-            if changed {
-                settings::save(s);
-            }
-            if s.overlay_readings.is_empty() {
-                theme::muted(ui, &th, "Pick at least one reading to see the overlay.");
-            }
-            ui.add_space(6.0);
-            let (mut graph, mut column) = (usize::from(s.overlay_graph), usize::from(s.overlay_column));
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Show").small().color(th.muted));
-                    changed |= theme::segmented(ui, &th, 200.0, &["Numbers", "Graph"], &mut graph);
-                });
-                ui.add_space(12.0);
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Layout").small().color(th.muted));
-                    changed |= theme::segmented(ui, &th, 200.0, &["Row", "Column"], &mut column);
-                });
-            });
-            if changed {
-                (s.overlay_graph, s.overlay_column) = (graph == 1, column == 1);
-                settings::save(s);
-            }
-            if s.overlay_graph {
-                theme::muted(ui, &th, "CPU and GPU each get one card: temperature on the left in orange, load on the right in your accent color, each with a line of the last 5 minutes. Load and memory use a fixed scale (0-100%, 0 to all of it); temperatures zoom to their recent range.");
-            }
-            let mut pinned = crate::overlay::pinned();
-            if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
-                crate::overlay::set_pinned(pinned);
-            }
-            let mut opacity = s.overlay_opacity as f32;
-            let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% (the default) is solid.");
-            s.overlay_opacity = opacity.round() as u32;
-            if done {
-                settings::save(s);
-            }
-            ui.add_space(6.0);
-            ui.label(RichText::new("Size").small().color(th.muted));
-            let sizes = [100, 125, 150];
-            let mut i = sizes.iter().position(|v| *v == s.overlay_size).unwrap_or(0);
-            if theme::segmented(ui, &th, 300.0, &["Small", "Medium", "Large"], &mut i) {
-                s.overlay_size = sizes[i];
-                settings::save(s);
-            }
-            ui.add_space(6.0);
-            if ui.button("Reset position").on_hover_text("Back to the top-left corner of the main screen").clicked() {
-                crate::overlay::reset_position();
-            }
-        }
-        theme::muted(ui, &th, "Needs the tray icon (Start with Windows). Changes show within a second.");
 
         gap(ui);
         title(ui, &th, "Temperature unit", "Only changes how temperatures are shown.");
@@ -198,6 +125,103 @@ impl App {
         if theme::segmented(ui, &th, 200.0, &["°C", "°F"], &mut i) {
             s.fahrenheit = i == 1;
             self.save_prefs(&ctx);
+        }
+    }
+
+    // ---------------------------------------------------------------- overlay
+    fn overlay_section(&mut self, ui: &mut Ui, live: &Result<Snapshot, IpcError>) {
+        let th = self.th;
+        let cfg = self.home.fans.cfg.clone();
+        let s = &mut self.home.rgb.s;
+        let (bar, mut float) = shows(&s.temps_as);
+        if theme::toggle_row(ui, &th, "Show the overlay", "Needs the tray icon (Start with Windows). Changes show within a second.", &mut float) {
+            s.temps_as = temps_as(bar, float).into();
+            settings::save(s);
+        }
+        theme::muted(ui, &th, "A small box that stays on top of every window, and of games in borderless or windowed mode (exclusive fullscreen hides it). Drag it anywhere; click it for the quick panel; right-click it to pin or unpin it. It comes back where you left it after a restart, and never goes past the edge of a screen.");
+        if !float {
+            return;
+        }
+
+        gap(ui);
+        title(ui, &th, "Readings", "Each part gets its own card, with what you pick side by side. Temperatures are orange; everything else is in your accent color.");
+        let mut changed = false;
+        for (group, items) in readings::choices(live.as_ref().ok(), cfg.as_ref()) {
+            ui.label(RichText::new(group).small().color(th.muted));
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in items {
+                    let on = s.overlay_readings.contains(&id);
+                    if theme::chip(ui, &th, &name, on).clicked() {
+                        if on {
+                            s.overlay_readings.retain(|r| *r != id);
+                        } else {
+                            s.overlay_readings.push(id);
+                        }
+                        changed = true;
+                    }
+                }
+            });
+            ui.add_space(2.0);
+        }
+        if changed {
+            settings::save(s);
+        }
+        if s.overlay_readings.is_empty() {
+            theme::muted(ui, &th, "Pick at least one reading to see the overlay.");
+        }
+
+        gap(ui);
+        title(ui, &th, "Look", "");
+        let (mut graph, mut column) = (usize::from(s.overlay_graph), usize::from(s.overlay_column));
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Show").small().color(th.muted));
+                changed |= theme::segmented(ui, &th, 200.0, &["Numbers", "Graphs"], &mut graph);
+            });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Layout").small().color(th.muted));
+                changed |= theme::segmented(ui, &th, 200.0, &["Row", "Column"], &mut column);
+            });
+        });
+        if changed {
+            (s.overlay_graph, s.overlay_column) = (graph == 1, column == 1);
+            settings::save(s);
+        }
+        theme::muted(
+            ui,
+            &th,
+            if s.overlay_graph {
+                "Like the Dashboard: a big number and the last 5 minutes under each reading. Usage and memory use a fixed scale (0-100%, 0 to all of it); temperatures zoom to their recent range."
+            } else {
+                "One line per card: \"CPU  52°  23%\"."
+            },
+        );
+        ui.add_space(4.0);
+        let mut opacity = s.overlay_opacity as f32;
+        let done = slider(ui, &th, 300.0, "Background", &mut opacity, 30.0..=100.0, 5.0, "%", "How solid the box is: lower lets the game show through, 100% (the default) is solid.");
+        s.overlay_opacity = opacity.round() as u32;
+        if done {
+            settings::save(s);
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Size").small().color(th.muted));
+        let sizes = [100, 125, 150];
+        let mut i = sizes.iter().position(|v| *v == s.overlay_size).unwrap_or(0);
+        if theme::segmented(ui, &th, 300.0, &["Small", "Medium", "Large"], &mut i) {
+            s.overlay_size = sizes[i];
+            settings::save(s);
+        }
+
+        gap(ui);
+        title(ui, &th, "Position", "");
+        let mut pinned = crate::overlay::pinned();
+        if theme::toggle_row(ui, &th, "Pin in place", "It can't be dragged by accident. Right-click it to unpin.", &mut pinned) {
+            crate::overlay::set_pinned(pinned);
+        }
+        if ui.button("Reset position").on_hover_text("Back to the top-left corner of the main screen").clicked() {
+            crate::overlay::reset_position();
         }
     }
 
@@ -673,6 +697,20 @@ fn monitor_picker(ui: &mut Ui, th: &Th, mons: &[Monitor], on: &str) -> Option<St
         }
     }
     clicked.and_then(|i| monitors::toggled(on, mons, i))
+}
+
+/// Whether temperatures go on the taskbar and the overlay, from the `tempsAs` setting.
+fn shows(temps_as: &str) -> (bool, bool) {
+    (matches!(temps_as, "taskbar" | "both"), matches!(temps_as, "overlay" | "both"))
+}
+
+fn temps_as(bar: bool, float: bool) -> &'static str {
+    match (bar, float) {
+        (true, true) => "both",
+        (true, false) => "taskbar",
+        (false, true) => "overlay",
+        (false, false) => "off",
+    }
 }
 
 fn gap(ui: &mut Ui) {
