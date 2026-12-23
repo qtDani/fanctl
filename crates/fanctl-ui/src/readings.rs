@@ -21,28 +21,88 @@ pub const GPU_TEMP: &str = "gpu0.core";
 pub enum Scale {
     /// Always from the first to the second value, e.g. 0–100 for load.
     Fixed(f32, f32),
-    /// Follows the values, spanning at least this much (temperatures: 10 °C), so small
+    /// Follows the values, spanning at least this much (temperatures: 20 °C), so small
     /// wobbles stay small.
     Follow(f32),
     /// From zero to a bit above the highest value, at least this high (speeds, power).
     Zero(f32),
+    /// Like `Zero`, but heights follow the square root of the value (network speeds), so one
+    /// big download doesn't flatten everything else into the baseline.
+    Root(f32),
+}
+
+/// Temperatures: a 3° wobble at idle stays a ripple, not a mountain range.
+pub const TEMP_SCALE: Scale = Scale::Follow(20.0);
+
+/// A graph's vertical range, and the spacing of its grid lines (round numbers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Axis {
+    pub lo: f32,
+    pub hi: f32,
+    pub step: f32,
+}
+
+/// The smallest of 1, 2 or 5 × a power of ten that is at least `x`.
+pub fn nice(x: f32) -> f32 {
+    if !(x > 0.0) || !x.is_finite() {
+        return 1.0;
+    }
+    let p = 10f32.powf(x.log10().floor());
+    [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|v| *v >= x * 0.999).unwrap_or(10.0 * p)
 }
 
 impl Scale {
+    /// How high `v` sits between the bottom (0) and the top (1) of a `lo`–`hi` graph.
+    pub fn pos(self, v: f32, lo: f32, hi: f32) -> f32 {
+        let f = ((v - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0);
+        if matches!(self, Scale::Root(_)) { f.sqrt() } else { f }
+    }
+
     /// The bottom and top for these samples.
     pub fn bounds(self, samples: &[f32]) -> (f32, f32) {
-        let lo = samples.iter().copied().fold(f32::MAX, f32::min);
-        let hi = samples.iter().copied().fold(f32::MIN, f32::max);
-        match self {
-            Scale::Fixed(a, b) => (a, b),
-            _ if samples.is_empty() => (0.0, 1.0),
+        let a = self.axis(samples, 1.0, 4.0);
+        (a.lo, a.hi)
+    }
+
+    /// The range for these samples, ending on round numbers so the graph doesn't rescale at
+    /// every new value, and a grid step giving at most `lines` lines. `unit` turns stored
+    /// values into shown ones (8 for bytes per second shown as bits) so the round numbers are
+    /// round on screen.
+    pub fn axis(self, samples: &[f32], unit: f32, lines: f32) -> Axis {
+        let lo = samples.iter().copied().fold(f32::MAX, f32::min) * unit;
+        let hi = samples.iter().copied().fold(f32::MIN, f32::max) * unit;
+        let (lo, hi) = match self {
+            Scale::Fixed(a, b) => (a * unit, b * unit),
+            _ if samples.is_empty() => (0.0, unit),
             Scale::Follow(min_span) => {
+                let min_span = min_span * unit;
+                let snap = nice(min_span / 4.0);
+                let span = (hi - lo).max(min_span);
                 let mid = (lo + hi) / 2.0;
-                let span = (hi - lo).max(min_span) * 1.15;
-                (mid - span / 2.0, mid + span / 2.0)
+                let mut bottom = ((mid - span / 2.0) / snap).floor() * snap;
+                let mut top = ((mid + span / 2.0) / snap).ceil() * snap;
+                // Keep the line off the edges.
+                if top - hi < snap * 0.3 {
+                    top += snap;
+                }
+                if lo - bottom < snap * 0.3 {
+                    bottom -= snap;
+                }
+                (bottom, top)
             }
-            Scale::Zero(min_top) => (0.0, (hi * 1.15).max(min_top)),
-        }
+            Scale::Zero(min_top) => {
+                let x = (hi * 1.05).max(min_top * unit);
+                let step = nice(x / lines);
+                (0.0, (x / step).ceil() * step)
+            }
+            Scale::Root(min_top) => {
+                let x = (hi * 1.1).max(min_top * unit);
+                let p = 10f32.powf(x.log10().floor());
+                let top = [1.0, 1.5, 2.0, 3.0, 5.0, 7.5, 10.0].into_iter().map(|m| m * p).find(|v| *v >= x).unwrap_or(10.0 * p);
+                (0.0, top)
+            }
+        };
+        Axis { lo: lo / unit, hi: hi / unit, step: nice((hi - lo) / lines) / unit }
     }
 }
 
@@ -132,7 +192,7 @@ pub fn reading(id: &str, snap: &Snapshot, cfg: Option<&Config>) -> Option<Readin
     let u = &snap.usage;
     let gpu = u.gpus.first();
     let r = |part, label: &str, key: &str, value: String, scale, temp| Some(Reading { part, label: label.into(), key: key.into(), value, scale, temp });
-    let temp = |part, key: &str, label: &str| r(part, label, key, theme::temp(sensor(snap, key)?), Scale::Follow(10.0), true);
+    let temp = |part, key: &str, label: &str| r(part, label, key, theme::temp(sensor(snap, key)?), TEMP_SCALE, true);
     let percent = |v: f32| format!("{v:.0}%");
     match id {
         "cpu.temp" => temp("CPU", CPU_TEMP, "Temp"),
@@ -155,16 +215,16 @@ pub fn reading(id: &str, snap: &Snapshot, cfg: Option<&Config>) -> Option<Readin
             let (i, d) = system_disk(snap)?;
             let part = if d.ssd == Some(false) { "Disk" } else { "SSD" };
             if id == "disk.temp" {
-                r(part, "Temp", &format!("disk{i}.temp"), theme::temp(d.temp?), Scale::Follow(10.0), true)
+                r(part, "Temp", &format!("disk{i}.temp"), theme::temp(d.temp?), TEMP_SCALE, true)
             } else {
                 r(part, "Active", &format!("disk{i}.active"), percent(d.active?), Scale::Fixed(0.0, 100.0), false)
             }
         }
-        "net.down" => r("Net", "Down", "net.down", join(bits_rate(u.net.as_ref()?.down)), Scale::Zero(125_000.0), false),
-        "net.up" => r("Net", "Up", "net.up", join(bits_rate(u.net.as_ref()?.up)), Scale::Zero(125_000.0), false),
+        "net.down" => r("Net", "Down", "net.down", join(bits_rate(u.net.as_ref()?.down)), Scale::Root(125_000.0), false),
+        "net.up" => r("Net", "Up", "net.up", join(bits_rate(u.net.as_ref()?.up)), Scale::Root(125_000.0), false),
         _ if id.starts_with("mb.temp") => {
             let s = snap.sensors.iter().find(|s| s.id == id)?;
-            r("Board", &short_board_label(&s.label), id, theme::temp(s.celsius?), Scale::Follow(10.0), true)
+            r("Board", &short_board_label(&s.label), id, theme::temp(s.celsius?), TEMP_SCALE, true)
         }
         _ => {
             let name = id.strip_prefix("fan:")?;

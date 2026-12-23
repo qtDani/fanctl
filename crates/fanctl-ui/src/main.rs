@@ -29,6 +29,7 @@ mod sys;
 mod sysinfo;
 mod taskbar;
 mod theme;
+mod titlebar;
 mod tray;
 mod wizard;
 

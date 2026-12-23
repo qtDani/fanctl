@@ -4,7 +4,7 @@
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use egui::{pos2, vec2, Align2, FontId, Rect, Sense, StrokeKind, Ui};
+use egui::Ui;
 
 use crate::dashboard::Dashboard;
 use crate::home::{Home, Sel};
@@ -12,7 +12,7 @@ use crate::ipc::{IpcError, Live};
 use crate::rgb::RgbTab;
 use crate::settings;
 use crate::sys;
-use crate::theme::{self, st, Th};
+use crate::theme::{self, Th};
 use crate::wizard::{self, Wizard};
 
 pub struct App {
@@ -118,69 +118,41 @@ impl App {
         }
 
         let th = self.th;
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(16)).show_inside(ui, |ui| {
-            if let Some(w) = &mut self.wizard {
-                match w.ui(ui, &th, snap) {
-                    wizard::Outcome::Continue => {}
-                    wizard::Outcome::Close => self.wizard = None,
-                    wizard::Outcome::Saved => {
-                        self.wizard = None;
-                        self.home.fans.reload();
-                        self.home.sel = Sel::Fan(0);
-                        self.tab = 1;
+        crate::titlebar::install(sys::MAIN_TITLE, &ctx);
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg)).show_inside(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let tabs = self.wizard.is_none().then_some(&mut self.tab);
+            crate::titlebar::show(ui, &th, live.as_ref().map_err(|_| ()), tabs);
+            egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 16 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                if let Some(w) = &mut self.wizard {
+                    match w.ui(ui, &th, snap) {
+                        wizard::Outcome::Continue => {}
+                        wizard::Outcome::Close => self.wizard = None,
+                        wizard::Outcome::Saved => {
+                            self.wizard = None;
+                            self.home.fans.reload();
+                            self.home.sel = Sel::Fan(0);
+                            self.tab = 1;
+                        }
                     }
+                    return;
                 }
-                return;
-            }
-            self.top_bar(ui, &live);
-            ui.add_space(10.0);
-            match self.tab {
-                0 => {
-                    if let Some(s) = snap {
-                        self.home.fans.ensure_loaded(crate::fans::gpu_present(s));
+                match self.tab {
+                    0 => {
+                        if let Some(s) = snap {
+                            self.home.fans.ensure_loaded(crate::fans::gpu_present(s));
+                        }
+                        let hist = self.live.history();
+                        self.dash.ui(ui, &th, snap, &hist, self.home.fans.cfg.as_ref());
                     }
-                    let hist = self.live.history();
-                    self.dash.ui(ui, &th, snap, &hist, self.home.fans.cfg.as_ref());
+                    1 => self.home.ui(ui, &th, snap),
+                    _ => self.settings_tab(ui, &live),
                 }
-                1 => self.home.ui(ui, &th, snap),
-                _ => self.settings_tab(ui, &live),
-            }
+            });
         });
         // Live values arrive once a second (Live repaints on its own); nothing else needs ticking.
         ctx.request_repaint_after(Duration::from_secs(2));
-    }
-
-    fn top_bar(&mut self, ui: &mut Ui, live: &Result<fanctl_core::ipc::Snapshot, IpcError>) {
-        let th = self.th;
-        let row = ui.available_rect_before_wrap();
-        let row = Rect::from_min_size(row.min, vec2(row.width(), 34.0));
-        ui.allocate_rect(row, Sense::hover());
-        let p = ui.painter();
-        theme::fan_icon(p, pos2(row.left() + 12.0, row.center().y), 24.0, th.accent);
-        p.text(pos2(row.left() + 32.0, row.center().y), Align2::LEFT_CENTER, "Fanctl", theme::semibold(17.0), th.text);
-
-        // temps on the right
-        if let Ok(s) = live {
-            let mut x = row.right();
-            for (id, label) in [("gpu0.core", "GPU"), ("cpu.tctl", "CPU")] {
-                if let Some(c) = s.sensors.iter().find(|x| x.id == id).and_then(|x| x.celsius) {
-                    let text = format!("{label}  {}", theme::temp(c));
-                    let galley = p.layout_no_wrap(text, FontId::proportional(13.0), th.text);
-                    let r = Rect::from_min_size(pos2(x - galley.size().x - 20.0, row.center().y - 13.0), vec2(galley.size().x + 20.0, 26.0));
-                    p.rect(r, theme::rad(), th.surface, st(1.0, th.border), StrokeKind::Inside);
-                    p.galley(r.center() - galley.size() / 2.0, galley, th.text);
-                    x = r.left() - 6.0;
-                }
-            }
-        } else {
-            p.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, "● service not running", FontId::proportional(12.5), th.bad);
-        }
-
-        let tabs_w = 390.0;
-        let tabs = Rect::from_center_size(row.center(), vec2(tabs_w, 34.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
-            theme::segmented(ui, &th, tabs_w, &["Dashboard", "Fans & lighting", "Settings"], &mut self.tab);
-        });
     }
 }
 

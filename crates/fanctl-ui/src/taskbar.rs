@@ -734,7 +734,6 @@ fn graph_line(history: &[f32], scale: Scale, slots: usize, cols: usize, top: f32
         return vec![None; cols];
     }
     let (lo, hi) = scale.bounds(samples);
-    let span = (hi - lo).max(1e-3);
     let first = (slots - n) as f32; // the slot of the oldest sample
     (0..cols)
         .map(|c| {
@@ -745,7 +744,7 @@ fn graph_line(history: &[f32], scale: Scale, slots: usize, cols: usize, top: f32
             let at = slot - first;
             let (a, frac) = (at.floor() as usize, at.fract());
             let v = if a + 1 < n { samples[a] + (samples[a + 1] - samples[a]) * frac } else { samples[n - 1] };
-            Some(bottom - ((v - lo) / span).clamp(0.0, 1.0) * (bottom - top))
+            Some(bottom - scale.pos(v, lo, hi) * (bottom - top))
         })
         .collect()
 }

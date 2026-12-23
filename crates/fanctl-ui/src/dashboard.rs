@@ -8,7 +8,7 @@ use fanctl_core::config::Config;
 use fanctl_core::ipc::{Snapshot, HISTORY_EVERY_MS, HISTORY_LEN};
 
 use crate::fans::group_state;
-use crate::readings::{self, bits_rate, bytes_rate, gb, size, History, Scale, CPU_TEMP};
+use crate::readings::{self, bits_rate, bytes_rate, gb, size, History, Scale, CPU_TEMP, TEMP_SCALE};
 use crate::sysinfo::{self, SysInfo};
 use crate::theme::{self, rgb, st, Th};
 
@@ -44,6 +44,8 @@ struct Col {
     color: Color32,
     key: String,
     scale: Scale,
+    /// Stored value → shown value, so the grid lands on round numbers (8: bytes as bits).
+    factor: f32,
     /// How a past value is written when hovering the graph.
     fmt: fn(f32) -> String,
     tip: Option<String>,
@@ -67,8 +69,14 @@ impl Footer {
 
 enum Body {
     Cols(Vec<Col>),
-    /// Label and temperature per line (the motherboard's sensors).
-    Rows(Vec<(String, String)>),
+    /// One line per sensor (the motherboard's): name, a small graph, the temperature.
+    Rows(Vec<Row>),
+}
+
+struct Row {
+    label: String,
+    value: String,
+    key: String,
 }
 
 struct Card {
@@ -123,11 +131,11 @@ impl Dashboard {
 
     fn temp_col(th: &Th, key: String, c: Option<f32>) -> Col {
         let num = c.map(|c| theme::temp(c)).unwrap_or_else(|| DASH.into());
-        Col { label: "Temp", num, unit: String::new(), after: String::new(), color: temp_color(th), key, scale: Scale::Follow(10.0), fmt: fmt_temp, tip: None }
+        Col { label: "Temp", num, unit: String::new(), after: String::new(), color: temp_color(th), key, scale: TEMP_SCALE, factor: 1.0, fmt: fmt_temp, tip: None }
     }
 
     fn pct_col(th: &Th, label: &'static str, key: String, v: Option<f32>) -> Col {
-        Col { label, num: or_dash(v.map(fmt_pct)), unit: String::new(), after: String::new(), color: th.accent, key, scale: Scale::Fixed(0.0, 100.0), fmt: fmt_pct, tip: None }
+        Col { label, num: or_dash(v.map(fmt_pct)), unit: String::new(), after: String::new(), color: th.accent, key, scale: Scale::Fixed(0.0, 100.0), factor: 1.0, fmt: fmt_pct, tip: None }
     }
 
     /// The cards, in reading order.
@@ -188,6 +196,7 @@ impl Dashboard {
                     color: th.accent,
                     key: "ram".into(),
                     scale: Scale::Fixed(0.0, total as f32),
+                    factor: 1.0 / (1u64 << 30) as f32,
                     fmt: fmt_gb,
                     tip: None,
                 }]),
@@ -230,7 +239,7 @@ impl Dashboard {
         if let Some(n) = &u.net {
             let col = |label: &'static str, key: &str, v: f64| {
                 let (num, unit) = bits_rate(v);
-                Col { label, num, unit: unit.into(), after: String::new(), color: th.accent, key: key.into(), scale: Scale::Zero(125_000.0), fmt: fmt_net, tip: None }
+                Col { label, num, unit: unit.into(), after: String::new(), color: th.accent, key: key.into(), scale: Scale::Root(125_000.0), factor: 8.0, fmt: fmt_net, tip: None }
             };
             let peak = |key: &str| hist.get(key).into_iter().reduce(f32::max).map(|v| fmt_net(v)).unwrap_or_else(|| DASH.into());
             cards.push(Card {
@@ -245,11 +254,17 @@ impl Dashboard {
         }
 
         // Motherboard
-        let rows: Vec<(String, String)> = s
+        let rows: Vec<Row> = s
             .sensors
             .iter()
             .filter(|x| x.id.starts_with("mb.temp"))
-            .filter_map(|x| Some((x.label.strip_prefix("Motherboard ").map(|n| format!("Sensor {n}")).unwrap_or_else(|| x.label.clone()), theme::temp(x.celsius?))))
+            .filter_map(|x| {
+                Some(Row {
+                    label: x.label.strip_prefix("Motherboard ").map(|n| format!("Sensor {n}")).unwrap_or_else(|| x.label.clone()),
+                    value: theme::temp(x.celsius?),
+                    key: x.id.clone(),
+                })
+            })
             .collect();
         if !rows.is_empty() {
             let model = match (self.info.board.is_empty(), self.info.bios.is_empty()) {
@@ -348,14 +363,24 @@ fn draw_card(ui: &Ui, th: &Th, rect: Rect, c: &Card, footer_h: f32, hist: &Histo
 
     match &c.body {
         Body::Rows(rows) => {
+            // The rows share the card's height; each has a small graph between name and value.
+            let row_h = ((rect.bottom() - 8.0 - top) / rows.len().max(1) as f32).clamp(24.0, 40.0);
+            let font = FontId::proportional(12.5);
+            let label_w = rows.iter().map(|r| p.layout_no_wrap(r.label.clone(), font.clone(), th.muted).size().x).fold(0.0, f32::max);
             let mut y = top;
-            for (i, (label, value)) in rows.iter().enumerate() {
+            for (i, row) in rows.iter().enumerate() {
                 if i > 0 {
                     p.line_segment([pos2(inner.left(), y), pos2(inner.right(), y)], st(1.0, th.border.gamma_multiply(0.6)));
                 }
-                p.text(pos2(inner.left(), y + 12.0), Align2::LEFT_CENTER, label, FontId::proportional(12.5), th.muted);
-                p.text(pos2(inner.right(), y + 12.0), Align2::RIGHT_CENTER, value, FontId::proportional(13.0), temp_color(th));
-                y += 24.0;
+                let mid = y + row_h / 2.0;
+                p.text(pos2(inner.left(), mid), Align2::LEFT_CENTER, &row.label, font.clone(), th.muted);
+                p.text(pos2(inner.right(), mid), Align2::RIGHT_CENTER, &row.value, FontId::proportional(13.0), temp_color(th));
+                let spark = Rect::from_min_max(pos2(inner.left() + label_w + 18.0, y + 6.0), pos2(inner.right() - 46.0, y + row_h - 6.0));
+                if spark.width() > 40.0 && spark.height() > 8.0 {
+                    let look = Look { scale: Scale::Follow(10.0), factor: 1.0, color: temp_color(th), fmt: fmt_temp, grid: false };
+                    graph(ui, th, spark, &hist.get(&row.key), &look);
+                }
+                y += row_h;
             }
         }
         Body::Cols(cols) => {
@@ -380,7 +405,8 @@ fn draw_card(ui: &Ui, th: &Th, rect: Rect, c: &Card, footer_h: f32, hist: &Histo
                     p.text(pos2(after_x, big.bottom() - 5.0), Align2::LEFT_BOTTOM, &col.after, FontId::proportional(12.0), th.muted);
                 }
                 let g = Rect::from_min_size(pos2(x, top + 44.0), vec2(cw, graph_h));
-                graph(ui, th, g, &hist.get(&col.key), col.scale, col.color, col.fmt);
+                let look = Look { scale: col.scale, factor: col.factor, color: col.color, fmt: col.fmt, grid: true };
+                graph(ui, th, g, &hist.get(&col.key), &look);
                 if let Some(tip) = &col.tip {
                     let id = ui.id().with(("dash-tip", &col.key));
                     let head = Rect::from_min_size(pos2(x, top), vec2(cw, 40.0));
@@ -422,24 +448,100 @@ fn draw_footer(p: &Painter, th: &Th, r: Rect, f: &Footer) {
     }
 }
 
+/// How a graph is drawn.
+struct Look {
+    scale: Scale,
+    factor: f32,
+    color: Color32,
+    fmt: fn(f32) -> String,
+    /// Grid lines with their values, and a baseline (the cards' graphs, not the small ones
+    /// in the motherboard's rows).
+    grid: bool,
+}
+
+/// Each value averaged with the two before and after it. Temperature sensors flicker by a
+/// degree or two from one reading to the next; the average is what the part is really at.
+fn smooth(samples: &[f32]) -> Vec<f32> {
+    (0..samples.len())
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(2), (i + 3).min(samples.len()));
+            samples[a..b].iter().sum::<f32>() / (b - a) as f32
+        })
+        .collect()
+}
+
+/// Grid values for a square-root graph, from the top down: round numbers (1, 2, 5 × a power
+/// of ten as shown) far enough apart to read, at most three.
+fn root_ticks(hi: f32, factor: f32, y_of: impl Fn(f32) -> f32, rect: Rect) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::new();
+    let mut p = 10f32.powf((hi * factor).log10().floor());
+    for _ in 0..4 {
+        for m in [5.0, 2.0, 1.0] {
+            let v = m * p / factor;
+            let y = y_of(v);
+            let apart = out.last().is_none_or(|&last| y - y_of(last) >= 16.0);
+            if out.len() < 3 && v <= hi * 1.001 && apart && y < rect.bottom() - 12.0 {
+                out.push(v);
+            }
+        }
+        p /= 10.0;
+    }
+    out
+}
+
+/// "40.0 Mbps" → "40 Mbps" for the grid's labels.
+fn tick(text: String) -> String {
+    text.replace(".00 ", " ").replace(".0 ", " ")
+}
+
 /// A reading's last minutes: a line with a soft fill under it. The full width holds five
 /// minutes and the newest value sits at the right edge, so a short history starts partway.
-/// Hovering shows the value at that moment.
-fn graph(ui: &Ui, th: &Th, rect: Rect, samples: &[f32], scale: Scale, color: Color32, fmt: fn(f32) -> String) {
+/// Faint lines at round values give the scale. Hovering shows the value at that moment.
+fn graph(ui: &Ui, th: &Th, rect: Rect, samples: &[f32], look: &Look) {
     let p = ui.painter();
-    p.line_segment([rect.left_bottom(), rect.right_bottom()], st(1.0, th.border));
+    if look.grid {
+        p.line_segment([rect.left_bottom(), rect.right_bottom()], st(1.0, th.border));
+    }
     let n = samples.len().min(HISTORY_LEN);
     if n < 2 {
         return;
     }
     let samples = &samples[samples.len() - n..];
-    let (lo, hi) = scale.bounds(samples);
+    // Temperatures (the scales that follow the values) are smoothed; load and speeds keep
+    // their peaks.
+    let shown = if matches!(look.scale, Scale::Follow(_)) { smooth(samples) } else { samples.to_vec() };
+    // Grid lines at least 16 px apart.
+    let lines = ((rect.height() - 4.0) / 16.0).floor().clamp(1.0, 4.0);
+    let axis = look.scale.axis(&shown, look.factor, lines);
+    let (lo, hi) = (axis.lo, axis.hi);
     let slots = (HISTORY_LEN - 1) as f32;
     let x_of = |i: usize| rect.right() - (n - 1 - i) as f32 / slots * rect.width();
-    let y_of = |v: f32| rect.bottom() - 1.0 - ((v - lo) / (hi - lo).max(1e-6)).clamp(0.0, 1.0) * (rect.height() - 3.0);
-    let pts: Vec<Pos2> = samples.iter().enumerate().map(|(i, &v)| pos2(x_of(i), y_of(v))).collect();
+    let y_of = |v: f32| rect.bottom() - 1.0 - look.scale.pos(v, lo, hi) * (rect.height() - 3.0);
+    let pts: Vec<Pos2> = shown.iter().enumerate().map(|(i, &v)| pos2(x_of(i), y_of(v))).collect();
 
-    let (r, g, b) = (color.r(), color.g(), color.b());
+    // Grid lines at round values; the ones too close to the baseline are left out.
+    let mut ticks = Vec::new();
+    if look.grid {
+        let line = th.border.gamma_multiply(if th.dark { 0.75 } else { 0.6 });
+        let values: Vec<f32> = if matches!(look.scale, Scale::Root(_)) {
+            root_ticks(hi, look.factor, |v| y_of(v), rect)
+        } else if axis.step > 0.0 {
+            let first = (lo / axis.step + 1e-3).ceil() as i64;
+            let last = (hi / axis.step + 1e-3).floor() as i64;
+            (first..=last.min(first + 6)).map(|k| k as f32 * axis.step).collect()
+        } else {
+            Vec::new()
+        };
+        for v in values {
+            let y = y_of(v);
+            if y < rect.bottom() - 12.0 {
+                p.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], st(1.0, line));
+                ticks.push((y, v));
+            }
+        }
+    }
+
+    let (r, g, b) = (look.color.r(), look.color.g(), look.color.b());
     let mut mesh = egui::Mesh::default();
     for pt in &pts {
         mesh.colored_vertex(*pt, Color32::from_rgba_unmultiplied(r, g, b, if th.dark { 80 } else { 64 }));
@@ -451,7 +553,20 @@ fn graph(ui: &Ui, th: &Th, rect: Rect, samples: &[f32], scale: Scale, color: Col
         mesh.add_triangle(c, a + 1, c + 1);
     }
     p.add(Shape::mesh(mesh));
-    p.add(Shape::line(pts.clone(), Stroke::new(1.6_f32, color)));
+    p.add(Shape::line(pts.clone(), Stroke::new(if look.grid { 1.6_f32 } else { 1.3 }, look.color)));
+    // Each grid line's value, always just under it at the left (a label that moved out of
+    // the readings' way would hop about as they change). A rim of the card's color keeps it
+    // readable where the line of readings runs through it.
+    for (y, v) in ticks {
+        let text = tick((look.fmt)(v));
+        let at = pos2(rect.left() + 1.0, y + 1.0);
+        let font = FontId::proportional(10.0);
+        let rim = p.layout_no_wrap(text.clone(), font.clone(), th.surface);
+        for d in [vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(0.0, -1.0), vec2(0.0, 1.0), vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0), vec2(1.0, -1.0)] {
+            p.galley(at + d, rim.clone(), th.surface);
+        }
+        p.galley(at, p.layout_no_wrap(text, font, th.muted), th.muted);
+    }
 
     // The value under the pointer.
     let Some(at) = ui.ctx().pointer_hover_pos().filter(|at| rect.expand2(vec2(0.0, 4.0)).contains(*at)) else { return };
@@ -462,10 +577,10 @@ fn graph(ui: &Ui, th: &Th, rect: Rect, samples: &[f32], scale: Scale, color: Col
     let i = n - 1 - from_right;
     let pt = pts[i];
     p.line_segment([pos2(pt.x, rect.top()), pos2(pt.x, rect.bottom())], st(1.0, th.muted.gamma_multiply(0.5)));
-    p.circle(pt, 3.5, color, st(1.5, th.surface));
+    p.circle(pt, 3.5, look.color, st(1.5, th.surface));
     let secs = from_right as u64 * HISTORY_EVERY_MS / 1000;
     let when = if secs == 0 { "now".to_owned() } else if secs < 60 { format!("{secs} s ago") } else { format!("{}:{:02} ago", secs / 60, secs % 60) };
-    let text = format!("{}  ·  {when}", fmt(samples[i]));
+    let text = format!("{}  ·  {when}", (look.fmt)(samples[i]));
     let galley = p.layout_no_wrap(text, FontId::proportional(11.5), th.text);
     let size = galley.size() + vec2(12.0, 6.0);
     let left = if pt.x + 8.0 + size.x > rect.right() { pt.x - 8.0 - size.x } else { pt.x + 8.0 };
@@ -609,7 +724,12 @@ pub(crate) mod preview {
     }
 
     /// Runs `ui` in a w×h window body (the window's background and margins) and writes a BMP.
-    pub fn render(path: &str, w: f32, h: f32, dark: bool, mut ui_fn: impl FnMut(&mut Ui, &Th)) {
+    pub fn render(path: &str, w: f32, h: f32, dark: bool, ui_fn: impl FnMut(&mut Ui, &Th)) {
+        render_with(path, w, h, dark, 16, ui_fn);
+    }
+
+    /// `render` with a margin of your choice (0 for a whole window, title bar included).
+    pub fn render_with(path: &str, w: f32, h: f32, dark: bool, margin: i8, mut ui_fn: impl FnMut(&mut Ui, &Th)) {
         let ctx = egui::Context::default();
         theme::load_fonts(&ctx);
         let th = theme::resolve(if dark { "dark" } else { "light" }, 0);
@@ -620,7 +740,7 @@ pub(crate) mod preview {
         let mut out = None;
         for _ in 0..3 {
             let o = ctx.run_ui(raw(), |ui| {
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(16)).show_inside(ui, |ui| ui_fn(ui, &th));
+                egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg).inner_margin(margin)).show_inside(ui, |ui| ui_fn(ui, &th));
             });
             all.append(o.textures_delta.clone());
             out = Some(o);
@@ -647,7 +767,19 @@ pub(crate) mod preview {
         let cfg = crate::ipc::get_config().ok();
         let mut dash = Dashboard::new();
         let dir = std::env::var("PREVIEW_DIR").unwrap_or_else(|_| ".".into());
-        render(&format!("{dir}/dash_live.bmp"), 1040.0, 676.0, true, |ui, th| dash.ui(ui, th, Some(&snap), &hist, cfg.as_ref()));
+        // PREVIEW_SIZE=1078x530 matches a window of another size.
+        let size = std::env::var("PREVIEW_SIZE").ok().and_then(|s| s.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))));
+        let (w, h) = size.unwrap_or((1040.0, 676.0));
+        let name = std::env::var("PREVIEW_NAME").unwrap_or_else(|_| "dash_live".into());
+        render_with(&format!("{dir}/{name}.bmp"), w, h, true, 0, |ui, th| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let mut tab = 0;
+            crate::titlebar::show(ui, th, Ok(&snap), Some(&mut tab));
+            egui::Frame::new().inner_margin(egui::Margin { left: 16, right: 16, top: 8, bottom: 16 }).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                dash.ui(ui, th, Some(&snap), &hist, cfg.as_ref());
+            });
+        });
         println!("{}", serde_json::to_string_pretty(&snap.usage).unwrap());
     }
 
