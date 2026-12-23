@@ -31,6 +31,7 @@ mod taskbar;
 mod theme;
 mod titlebar;
 mod tray;
+mod winplace;
 mod wizard;
 
 pub const WINDOW_ICON: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/window_64.rgba"));

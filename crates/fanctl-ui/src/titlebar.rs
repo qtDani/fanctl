@@ -57,6 +57,20 @@ pub fn install(title: &str, ctx: &egui::Context) {
     }
 }
 
+/// Saves where the window is at the moments it may be the last chance to: after a move or
+/// resize, before minimizing, on closing and when Windows shuts down.
+fn remember(h: HWND, msg: u32, w: WPARAM) {
+    let leaving = match msg {
+        WM_EXITSIZEMOVE | WM_CLOSE => true,
+        WM_ENDSESSION => w != 0,
+        WM_SYSCOMMAND => w as u32 & 0xFFF0 == SC_MINIMIZE,
+        _ => false,
+    };
+    if leaving {
+        crate::winplace::save(h);
+    }
+}
+
 fn repaint() {
     if let Some(c) = CTX.get() {
         c.request_repaint();
@@ -74,6 +88,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         let dpi = GetDpiForWindow(h);
         GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
     };
+    remember(h, msg, w);
     match msg {
         WM_NCCALCSIZE if w != 0 => {
             // Windows' own sides and bottom, but no caption: the client starts at the top.

@@ -119,6 +119,7 @@ impl App {
 
         let th = self.th;
         crate::titlebar::install(sys::MAIN_TITLE, &ctx);
+        crate::winplace::restore_once(sys::MAIN_TITLE, self.home.rgb.s.remember_window);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(th.bg)).show_inside(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let tabs = self.wizard.is_none().then_some(&mut self.tab);

@@ -90,6 +90,9 @@ impl App {
             sys::set_autostart(s.start_at_login);
             settings::save(s);
         }
+        if theme::toggle_row(ui, &th, "Remember the window", "Opens where you left it, at the same size", &mut s.remember_window) {
+            settings::save(s);
+        }
         if theme::toggle_row(ui, &th, "Restore lighting at login", "Re-applies your colors after a restart", &mut s.rgb_at_login) {
             settings::save(s);
         }

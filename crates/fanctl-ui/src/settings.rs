@@ -29,6 +29,9 @@ pub struct Settings {
     pub start_at_login: bool,
     /// Re-apply the saved RGB colors at login.
     pub rgb_at_login: bool,
+    /// The window opens where, and as large as, it was last left (the place itself is in
+    /// window.txt, see winplace.rs).
+    pub remember_window: bool,
     /// UI size in percent (90, 100, 110, 125).
     pub ui_scale: u32,
     /// Show temperatures in °F (curves are still stored in °C).
@@ -67,6 +70,7 @@ impl Default for Settings {
             rounded: true,
             start_at_login: true,
             rgb_at_login: true,
+            remember_window: true,
             ui_scale: 100,
             fahrenheit: false,
             tray_shows: "both".into(),
@@ -120,6 +124,7 @@ pub fn load() -> Settings {
             "brightness" => value.parse::<i32>().map(|v| s.brightness = v.clamp(0, 100)).is_ok(),
             "startAtLogin" => { s.start_at_login = value == "1"; true }
             "rgbAtLogin" => { s.rgb_at_login = value == "1"; true }
+            "rememberWindow" => { s.remember_window = value == "1"; true }
             // "corners" (v0.1) always held "square", the old default, so it's ignored.
             "cornerStyle" => { s.rounded = value != "square"; true }
             "uiScale" => value.parse::<u32>().map(|v| s.ui_scale = v.clamp(80, 150)).is_ok(),
@@ -178,7 +183,7 @@ pub fn save(s: &Settings) {
         if s.fahrenheit { "f" } else { "c" }, s.tray_shows
     );
     let (opacity, size) = (s.overlay_opacity.to_string(), s.overlay_size.to_string());
-    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size), ("overlayShows", if s.overlay_graph { "graph" } else { "numbers" }), ("overlayReadings", &s.overlay_readings.join(",")), ("overlayLayout", if s.overlay_column { "column" } else { "row" })] {
+    for (k, v) in [("taskbarOn", s.taskbar_on.as_str()), ("tempsAs", s.temps_as.as_str()), ("overlayOpacity", &opacity), ("overlaySize", &size), ("overlayShows", if s.overlay_graph { "graph" } else { "numbers" }), ("overlayReadings", &s.overlay_readings.join(",")), ("overlayLayout", if s.overlay_column { "column" } else { "row" }), ("rememberWindow", b(s.remember_window))] {
         text += &format!("{k}={v}");
         text += CRLF;
     }
